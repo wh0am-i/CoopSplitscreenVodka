@@ -4,7 +4,9 @@ Projeto independente de multiplayer local em tela dividida para GTA VI no VODKA.
 
 ## Launcher
 
-`Play-CoopSplitscreenVodka.bat` usa o `vodka.exe` selecionado no launcher do VODKA e carrega a DLL do projeto de um diretório separado, via `LARP_MODS_DIR`. Lê a configuração existente do VODKA e reaproveita os caminhos de jogo, dados, cache e substituições de shader. A execução escreve um log próprio em `runtime/logs`.
+Na primeira execução, `Play-CoopSplitscreenVodka.bat` abre o setup. Informe ou confirme a pasta do VODKA ou seu `vodka.exe`, a pasta do jogo, as pastas de cache, dados e substituições de shader, o preset do console e, se quiser, um arquivo de controles. O setup usa a configuração do VODKA para sugerir valores quando ela estiver disponível. Confirme o cache já utilizado para reaproveitar os pipelines compilados.
+
+O setup salva as escolhas em `runtime/paths.local.json`, ignorado pelo Git. Para refazê-lo, execute `Play-CoopSplitscreenVodka.bat --setup`. Ao terminar, abra o BAT novamente para jogar. Nesse momento, o launcher usa os caminhos salvos, procura os runtimes gráficos opcionais nas instalações selecionadas e carrega a DLL do projeto via `LARP_MODS_DIR`. Cada execução escreve um log próprio em `runtime/logs`.
 
 Use `Play-CoopSplitscreenVodka.bat --check` para conferir executável, argumentos, cache e DLL da build sem abrir o jogo. No teste manual, execute o BAT sem argumentos. O log deve indicar `Mod CoopSplitscreenVodka-<build> loaded` e o caminho da DLL. Esse registro comprova que o VODKA carregou a DLL específica da build. A DLL desta fase exporta um identificador para verificação isolada.
 

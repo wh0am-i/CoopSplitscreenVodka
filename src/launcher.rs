@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+mod setup;
+
 use serde_json::Value;
 use std::{
     env,
@@ -23,7 +25,7 @@ fn configured_path(paths: &Value, key: &str) -> Option<PathBuf> {
 fn required_path(paths: &Value, key: &str) -> io::Result<PathBuf> {
     configured_path(paths, key)
         .filter(|path| path.is_absolute())
-        .ok_or_else(|| invalid(format!("Set {key} in the VODKA launcher first.")))
+        .ok_or_else(|| invalid(format!("Set {key} using Play-CoopSplitscreenVodka.bat --setup.")))
 }
 
 fn require_file(path: &Path) -> io::Result<()> {
@@ -49,21 +51,13 @@ struct Launch {
 impl Launch {
     fn from_config(config: Value, runtime: &Path) -> io::Result<Self> {
         let paths = &config["paths"];
-        let exe = required_path(paths, "larpExe")?;
-        if !exe.file_name().is_some_and(|name| name.eq_ignore_ascii_case("vodka.exe")) {
-            return Err(invalid("Select the stock vodka.exe in the VODKA launcher."));
-        }
-        require_file(&exe)?;
-        let install = exe.parent().expect("absolute executable path");
+        let exe = setup::vodka_executable(required_path(paths, "larpExe")?)?;
         let game_dir = required_path(paths, "gameDir")?;
-        let game_exe = game_dir.join("game_scarlett_master.exe");
+        let game_exe = game_dir.join(setup::GAME_EXE);
         require_file(&game_exe)?;
-        let cache = required_path(paths, "cacheDir")?;
-        let data = required_path(paths, "dataDir")?;
-        let shaders = configured_path(paths, "shaderReplace").unwrap_or_else(|| install.join("shader-replace"));
-        if !shaders.is_absolute() || !shaders.is_dir() {
-            return Err(invalid(format!("Shader replacements unavailable: {}", shaders.display())));
-        }
+        let cache = setup::verify_directory(required_path(paths, "cacheDir")?, true)?;
+        let data = setup::verify_directory(required_path(paths, "dataDir")?, true)?;
+        let shaders = setup::verify_directory(required_path(paths, "shaderReplace")?, false)?;
         let bindings = configured_path(paths, "bindings")
             .filter(|path| path.is_absolute() && path.is_file())
             .or_else(|| {
@@ -138,7 +132,7 @@ impl Launch {
 fn console(options: &Value) -> io::Result<&str> {
     match options["console"].as_str().unwrap_or("series-s") {
         value @ ("series-s" | "series-x") => Ok(value),
-        _ => Err(invalid("Select Series S or Series X in the VODKA launcher.")),
+        _ => Err(invalid("Select Series S or Series X using Play-CoopSplitscreenVodka.bat --setup.")),
     }
 }
 
@@ -208,26 +202,41 @@ fn apply_options(command: &mut Command, options: &Value) {
 }
 
 fn run() -> io::Result<ExitCode> {
-    let check = match env::args_os().skip(1).collect::<Vec<_>>().as_slice() {
-        [] => false,
-        [flag] if flag == "--check" => true,
-        _ => return Err(invalid("Usage: Play-CoopSplitscreenVodka.bat [--check]")),
+    enum Mode { Play, Check, Setup }
+    let mode = match env::args_os().skip(1).collect::<Vec<_>>().as_slice() {
+        [] => Mode::Play,
+        [flag] if flag == "--check" => Mode::Check,
+        [flag] if flag == "--setup" => Mode::Setup,
+        _ => return Err(invalid("Usage: Play-CoopSplitscreenVodka.bat [--check | --setup]")),
     };
-    let appdata = env::var_os("APPDATA").ok_or_else(|| invalid("APPDATA is unavailable."))?;
-    let config = PathBuf::from(appdata).join("app.skuza.vodka").join("launcher-config.json");
-    let document = fs::read_to_string(&config).map_err(|error| invalid(format!("{}: {error}", config.display())))?;
-    let config = serde_json::from_str(document.trim_start_matches('\u{feff}')).map_err(|error| invalid(error.to_string()))?;
     let executable = env::current_exe()?;
     let runtime = executable.parent().expect("launcher executable directory");
+    let config = setup::load(runtime);
+    if matches!(mode, Mode::Setup) {
+        if let Err(error) = &config { eprintln!("Previous setup could not be read: {error}"); }
+        setup::configure(runtime, config.ok().flatten())?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let config = match config? {
+        Some(config) => config,
+        None if matches!(mode, Mode::Play) => {
+            setup::configure(runtime, None)?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        None => return Err(invalid("Run Play-CoopSplitscreenVodka.bat --setup first.")),
+    };
     let launch = Launch::from_config(config, runtime)?;
     let mut command = launch.command()?;
     println!("CoopSplitscreenVodka {BUILD_ID}");
     println!("VODKA: {}", launch.exe.display());
+    println!("Game: {}", launch.game_exe.display());
     println!("Module: {}", launch.module.display());
     println!("Cache: {}", launch.cache.display());
     println!("Data: {}", launch.data.display());
+    println!("Shader replacements: {}", launch.shaders.display());
+    if let Some(bindings) = &launch.bindings { println!("Bindings: {}", bindings.display()); }
     println!("Arguments: {:?}", command.get_args().collect::<Vec<_>>());
-    if check {
+    if matches!(mode, Mode::Check) {
         println!("Launch configuration verified.");
         return Ok(ExitCode::SUCCESS);
     }

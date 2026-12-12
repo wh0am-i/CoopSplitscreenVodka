@@ -3,3 +3,4 @@
 /logs/
 /incoming/
 *.local
+paths.local.json
