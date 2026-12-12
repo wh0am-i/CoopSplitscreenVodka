@@ -1,0 +1,16 @@
+[package]
+name = "coop-splitscreen-vodka"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[[bin]]
+name = "coop-splitscreen-vodka-launcher"
+path = "src/launcher.rs"
+
+[dependencies]
+serde_json = "=1.0.154"

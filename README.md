@@ -1,0 +1,38 @@
+# CoopSplitscreenVodka
+
+Projeto independente de multiplayer local em tela dividida para GTA VI no VODKA. A primeira entrega valida a integração com o carregador de módulos do VODKA 0.7.0. A criação de jogadores, as câmeras e a renderização em tela dividida pertencem às próximas fases.
+
+## Launcher
+
+`Play-CoopSplitscreenVodka.bat` usa o `vodka.exe` selecionado no launcher do VODKA e carrega a DLL do projeto de um diretório separado, via `LARP_MODS_DIR`. Lê a configuração existente do VODKA e reaproveita os caminhos de jogo, dados, cache e substituições de shader. A execução escreve um log próprio em `runtime/logs`.
+
+Use `Play-CoopSplitscreenVodka.bat --check` para conferir executável, argumentos, cache e DLL da build sem abrir o jogo. No teste manual, execute o BAT sem argumentos. O log deve indicar `Mod CoopSplitscreenVodka-<build> loaded` e o caminho da DLL. Esse registro comprova que o VODKA carregou a DLL específica da build. A DLL desta fase exporta um identificador para verificação isolada.
+
+## Compilação
+
+Use Rust 1.98.1 e MSVC x64. Defina `COOP_BUILD_ID` com um identificador curto da árvore fonte, como os primeiros 12 caracteres de `git rev-parse HEAD^{tree}`, e use o mesmo valor nos artefatos.
+
+```powershell
+$env:COOP_BUILD_ID = 'seu-id-de-build'
+cargo +1.98.1 test --locked
+cargo +1.98.1 build --release --locked
+```
+
+Monte os arquivos ao lado do BAT como segue.
+
+```text
+Play-CoopSplitscreenVodka.bat
+runtime/
+  coop-splitscreen-vodka-launcher.exe
+  mods/<build>/CoopSplitscreenVodka-<build>.dll
+```
+
+O Cargo gera o executável e `coop_splitscreen_vodka.dll` em `target/release`. Use o nome indicado acima ao preparar a DLL. Cada build tem seu próprio diretório de mods para o launcher selecionar só a versão correspondente.
+
+## Próximos marcos
+
+A integração usa o carregador nativo do VODKA. O próximo marco é localizar os pontos de criação e atualização dos contextos locais de jogador e o limite entre simulação do mundo e renderização. A primeira prova em jogo deverá ligar P2 a seu próprio personagem, entrada e câmera e compor duas vistas de uma única simulação. O P1 mantém a identidade usada pelo Modo História. Recursos como inventário, HUD e roda de armas dependem de identificar quais estados pertencem ao jogador e quais são globais.
+
+## Créditos
+
+[vyksav](https://github.com/vyksav/4PlayersCoop) e [ToxiCreep](https://github.com/ToxiCreep/4PlayersCoopVodka0.6.0) inspiraram a investigação do cooperativo local. [VODKA](https://github.com/skuza-oss/vodka) fornece a camada de compatibilidade e o carregador nativo. [LarpCity VR](https://github.com/BVRMods/larp-vr) é uma referência para a investigação de múltiplas perspectivas. O código do projeto usa [GPL-3.0-or-later](LICENSE).
