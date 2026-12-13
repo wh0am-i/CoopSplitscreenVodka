@@ -299,7 +299,7 @@ fn run() -> io::Result<ExitCode> {
     let output = File::create_new(&log)?;
     println!("Log: {}", log.display());
     #[cfg(windows)]
-    let status = panel::run_game(command, output, &log, slots, runtime)?;
+    let status = panel::run_game(command, output, &log, slots, runtime, &launch.data)?;
     #[cfg(not(windows))]
     let status = {
         let mut command = command;

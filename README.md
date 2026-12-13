@@ -47,6 +47,14 @@ O Cargo gera o executável e `coop_splitscreen_vodka.dll` em `target/release`. C
 
 O modo experimental desativa geração de quadros. As duas metades usam capturas de quadros alternados e podem mostrar instantes diferentes. Veja o [funcionamento do módulo nativo e as limitações atuais](docs/split-prototype.md).
 
+## Progresso do P2
+
+No F8, selecione em **P2 save slot** o slot que você carregou no Modo História, depois adicione o P2. O menu seleciona automaticamente quando existe um único slot compatível. **Temporary** inicia uma sessão sem gravação. **P2 appearance** permite carregar o visual salvo ou escolher um dos dois visuais.
+
+Com o P2 ativo, salve no mesmo slot e retorne à exploração livre. Cada versão confirmada pelo VODKA recebe um arquivo de progresso do mod ao lado dos dados do título. Ele guarda a carteira, o visual escolhido, as armas do catálogo do mod, a arma selecionada e a munição do P2. O save nativo continua pertencendo ao Modo História do P1.
+
+O fogo amigo fica habilitado durante a sessão. Para o P2, mire com o gatilho esquerdo ou botão direito do mouse e dispare com o gatilho direito ou botão esquerdo. Use Y no controle ou E no teclado para alternar entre as armas disponíveis. A restauração cobre os presets e o catálogo atual do mod. Compras, roupas por peça e inventários de missão do Modo História ainda exigem integração própria.
+
 ## Próximos marcos
 
 O P1 mantém a identidade usada pelo Modo História. O próximo marco é validar os dois jogadores dentro do jogo e identificar onde a engine prepara a cena para emparelhar as duas vistas na mesma atualização do mundo. Veja o [mapa da integração](docs/runtime.md).

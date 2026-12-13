@@ -6,6 +6,8 @@ use std::ffi::c_char;
 pub mod input_bridge;
 #[cfg(windows)]
 mod routed_pad;
+#[cfg(windows)]
+pub mod profiles;
 
 const BUILD_ID: &str = concat!(env!("COOP_BUILD_ID"), "\0");
 
@@ -84,6 +86,38 @@ pub unsafe extern "C" fn coop_splitscreen_vodka_read_menu_v1(
     unsafe { out.write(frame.unwrap_or(MenuFrame::CLOSED)); }
     i32::from(frame.is_some())
 }
+
+/// # Safety
+/// The caller must provide a writable, aligned profile of the specified size.
+#[cfg(windows)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn coop_splitscreen_vodka_open_profile_v1(
+    slot: u16, out: *mut profiles::P2Profile, bytes: u32,
+) -> i32 {
+    if out.is_null() || bytes != size_of::<profiles::P2Profile>() as u32 { return 0; }
+    let Ok(state) = profiles::begin(slot) else { return 0; };
+    unsafe { out.write(state); }
+    1
+}
+
+/// # Safety
+/// The caller must provide a readable, aligned profile of the specified size.
+#[cfg(windows)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn coop_splitscreen_vodka_save_profile_v1(
+    input: *const profiles::P2Profile, bytes: u32, close: i32,
+) -> i32 {
+    if input.is_null() || bytes != size_of::<profiles::P2Profile>() as u32 { return 0; }
+    let state = unsafe { input.read() };
+    if let Some(reply) = session_reply() {
+        reply.publish_loadout(state.money, state.ammo.get(state.selected as usize).copied().unwrap_or(0));
+    }
+    i32::from(profiles::persist(state, close != 0).is_ok())
+}
+
+#[cfg(windows)]
+#[unsafe(no_mangle)]
+pub extern "C" fn coop_splitscreen_vodka_abandon_profile_v1() { profiles::abandon(); }
 
 #[cfg(test)]
 mod tests {

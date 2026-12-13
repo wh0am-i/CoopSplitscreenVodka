@@ -5,7 +5,7 @@ use crate::controllers::{KEYBOARD, device_label};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Status {
     Waiting, Idle, Adding, Preparing, Split, Removing,
-    NeedStory, DeviceLost, SpawnFailed, CameraFailed, LeftStory, Paused, Recovering,
+    NeedStory, DeviceLost, SpawnFailed, CameraFailed, LeftStory, Paused, Recovering, ProfileFailed,
 }
 
 impl Status {
@@ -14,7 +14,7 @@ impl Status {
             1 => Self::Idle, 2 => Self::Adding, 3 => Self::Preparing,
             4 => Self::Split, 5 => Self::Removing, 6 => Self::NeedStory,
             7 => Self::DeviceLost, 8 => Self::SpawnFailed, 9 => Self::CameraFailed,
-            10 => Self::LeftStory, 11 => Self::Paused, 12 => Self::Recovering,
+            10 => Self::LeftStory, 11 => Self::Paused, 12 => Self::Recovering, 13 => Self::ProfileFailed,
             _ => Self::Waiting,
         }
     }
@@ -38,6 +38,7 @@ impl Status {
             Self::LeftStory => "P2 removed after leaving active gameplay.",
             Self::Paused => "P2 retained · split-screen suspended during pause",
             Self::Recovering => "P2 retained · restoring both views…",
+            Self::ProfileFailed => "P2 profile unavailable for this save slot.",
         }
     }
 }
@@ -53,6 +54,8 @@ pub(crate) struct Menu {
     pub command: u16,
     pub connected: [bool; 4],
     pub routed: bool,
+    pub story_slot: u16,
+    pub appearance: u16,
     token: u16,
     status: Status,
     notice: Option<Notice>,
@@ -63,6 +66,7 @@ impl Menu {
         slots[2..].fill(0);
         Self {
             open: false, row: 0, slots, command: 0, connected: [false; 4], routed: false,
+            story_slot: 0, appearance: 0,
             token: 0, status: Status::Waiting, notice: None,
         }
     }
@@ -104,14 +108,27 @@ impl Menu {
     fn awaiting_reply(self) -> bool { self.command != self.token }
 
     pub(crate) fn move_row(&mut self, delta: i32) {
-        self.row = (self.row as i32 + delta).rem_euclid(3) as usize;
+        self.row = (self.row as i32 + delta).rem_euclid(5) as usize;
         self.notice = None;
     }
 
-    pub(crate) fn change_device(&mut self, delta: i32) {
-        if self.row > 1 { return; }
+    pub(crate) fn change(&mut self, delta: i32, saves: &[u16]) {
+        if self.row == 2 { return; }
         if self.awaiting_reply() || self.status.busy() || self.has_p2() {
             self.notice = Some(Notice::Busy);
+            return;
+        }
+        if self.row == 3 {
+            let current = saves.iter().position(|slot| slot + 1 == self.story_slot)
+                .map_or(0, |index| index + 1);
+            let next = (current as i32 + delta).rem_euclid(saves.len() as i32 + 1) as usize;
+            self.story_slot = next.checked_sub(1).map_or(0, |index| saves[index] + 1);
+            self.notice = None;
+            return;
+        }
+        if self.row == 4 {
+            self.appearance = (i32::from(self.appearance) + delta).rem_euclid(3) as u16;
+            self.notice = None;
             return;
         }
         let other = self.slots[1 - self.row];
@@ -130,8 +147,8 @@ impl Menu {
         slot == KEYBOARD || ((1..=4).contains(&slot) && self.connected[usize::from(slot - 1)])
     }
 
-    pub(crate) fn activate(&mut self) {
-        if self.row < 2 { self.change_device(1); return; }
+    pub(crate) fn activate(&mut self, saves: &[u16]) {
+        if self.row != 2 { self.change(1, saves); return; }
         if self.awaiting_reply() || self.status.busy() || self.status == Status::Waiting { return; }
         let add = !self.has_p2();
         if add && !self.routed { self.notice = Some(Notice::Route); return; }
@@ -144,7 +161,7 @@ impl Menu {
         self.notice = None;
     }
 
-    pub(crate) fn entries(self) -> [String; 3] {
+    pub(crate) fn entries(self) -> [String; 5] {
         let device = |index: usize| {
             let slot = self.slots[index];
             let connection = if self.is_connected(slot) { "Connected" } else { "Disconnected" };
@@ -153,6 +170,11 @@ impl Menu {
         [
             device(0), device(1),
             if self.has_p2() { "Remove player 2" } else { "Add player 2" }.into(),
+            self.story_slot.checked_sub(1).map_or_else(
+                || "P2 save slot   ‹ Temporary ›".into(),
+                |slot| format!("P2 save slot   ‹ SARC{slot:04} ›"),
+            ),
+            format!("P2 appearance   ‹ {} ›", ["Saved look", "Abel", "Danny"][usize::from(self.appearance)]),
         ]
     }
 
@@ -172,25 +194,25 @@ mod tests {
         let mut menu = Menu::new([1, KEYBOARD, 0, 0]);
         menu.observe((0, 1));
         menu.row = 1;
-        menu.change_device(1);
+        menu.change(1, &[]);
         assert_eq!(menu.slots[..2], [1, 2]);
         menu.routed = true;
         menu.row = 2;
-        menu.activate();
+        menu.activate(&[]);
         assert_eq!(menu.command, 0);
         menu.connected = [true, true, false, false];
-        menu.activate();
+        menu.activate(&[]);
         let add = menu.command;
         assert_eq!(add & 1, 1);
-        menu.activate();
+        menu.activate(&[]);
         assert_eq!(menu.command, add);
         assert!(!menu.has_p2());
         menu.observe((add, 8));
         assert!(!menu.has_p2());
-        menu.activate();
+        menu.activate(&[]);
         menu.observe((menu.command, 4));
         assert!(menu.has_p2());
-        menu.activate();
+        menu.activate(&[]);
         assert_eq!(menu.command & 1, 0);
         assert!(menu.has_p2());
         menu.observe((menu.command, 1));
@@ -205,7 +227,7 @@ mod tests {
         assert!(menu.has_p2());
         menu.row = 2;
         assert_eq!(menu.entries()[2], "Remove player 2");
-        menu.activate();
+        menu.activate(&[]);
         assert_eq!(menu.command, 4);
     }
 }

@@ -224,6 +224,7 @@ pub(crate) fn run_game(
     log_path: &Path,
     slots: [u8; 4],
     runtime: &Path,
+    data: &Path,
 ) -> io::Result<ExitStatus> {
     let log_reader = File::open(log_path);
     let mut publisher = Publisher::create()?;
@@ -252,7 +253,7 @@ pub(crate) fn run_game(
             scope,
             || {
                 let probe = log_reader.and_then(|file| Probe::connect(process, file));
-                run(process, &running, &mut output, slots, &mut publisher, probe, runtime, &pads);
+                run(process, &running, &mut output, slots, &mut publisher, probe, runtime, data, &pads);
             },
         ) {
             eprintln!("CoopSplitscreenVodka: diagnostics worker could not start: {error}");
@@ -271,6 +272,7 @@ fn run(
     publisher: &mut Publisher,
     probe: io::Result<Probe>,
     runtime: &Path,
+    data: &Path,
     pads: &Mutex<[PlayerInput; 4]>,
 ) {
     let panel = create_window();
@@ -284,7 +286,7 @@ fn run(
     if let Err(error) = &probe {
         log(output, format_args!("could not observe story state: {error}"));
     }
-    panel_loop(window, process, running, output, slots, publisher, probe.ok(), runtime, pads);
+    panel_loop(window, process, running, output, slots, publisher, probe.ok(), runtime, data, pads);
     publisher.publish_menu(MenuFrame::CLOSED);
     publisher.publish(false, slots.map(|slot| PlayerInput { slot, ..Default::default() }));
     if let Ok((window, module)) = panel {
@@ -357,12 +359,14 @@ fn panel_loop(
     publisher: &mut Publisher,
     mut probe: Option<Probe>,
     runtime: &Path,
+    data: &Path,
     pads: &Mutex<[PlayerInput; 4]>,
 ) {
     let mut hotkey = ForegroundKey::default();
     let mut menu = Menu::new(slots);
     let mut keys: [ForegroundKey; 6] = std::array::from_fn(|_| ForegroundKey::default());
     let mut last_menu_key = 0u32;
+    let mut saves: Vec<u16> = Vec::new();
     let mut suppress_until_release = false;
     let mut enabled = false;
     let mut shown = None;
@@ -408,6 +412,13 @@ fn panel_loop(
         let menu_was_open = menu.open;
         if menu_key.wrapping_sub(last_menu_key) & 1 != 0 {
             menu.open = !menu.open;
+            if menu.open && !menu.has_p2() {
+                saves = coop_splitscreen_vodka::profiles::story_slots(data)
+                    .into_iter().map(|slot| slot.number).collect();
+                if !saves.iter().any(|slot| slot + 1 == menu.story_slot) {
+                    menu.story_slot = if saves.len() == 1 { saves[0] + 1 } else { 0 };
+                }
+            }
         } else if menu.open {
             let previous = menu.slots;
             let previous_command = menu.command;
@@ -415,9 +426,9 @@ fn panel_loop(
             else {
                 if pressed[0] { menu.move_row(-1); }
                 if pressed[1] { menu.move_row(1); }
-                if pressed[2] { menu.change_device(-1); }
-                if pressed[3] { menu.change_device(1); }
-                if pressed[4] { menu.activate(); }
+                if pressed[2] { menu.change(-1, &saves); }
+                if pressed[3] { menu.change(1, &saves); }
+                if pressed[4] { menu.activate(&saves); }
             }
             if previous != menu.slots || previous_command != menu.command {
                 if let Err(error) = controllers::save(runtime, menu.slots) {
@@ -444,11 +455,16 @@ fn panel_loop(
             });
         }
         players[1].reserved = menu.command;
+        players[2].reserved = menu.story_slot;
+        players[3].reserved = menu.appearance;
         let frame = publisher.publish(target.is_some(), players);
         let snapshot = if menu.open {
-            let [p1, p2, action] = menu.entries();
-            let connected = menu.connected_devices();
-            MenuFrame::open(menu.row, [&p1, &p2, &action, menu.label(), &connected])
+            let [p1, p2, action, save, appearance] = menu.entries();
+            let details = if menu.has_p2() {
+                let (money, ammo) = publisher.p2_loadout();
+                format!("P2 wallet ${money} · {ammo} rounds")
+            } else { menu.connected_devices() };
+            MenuFrame::open(menu.row, [&p1, &p2, &action, &save, &appearance, menu.label(), &details])
         } else { MenuFrame::CLOSED };
         publisher.publish_menu(snapshot);
         // SAFETY: F11 is queried only while the VODKA child owns the foreground.

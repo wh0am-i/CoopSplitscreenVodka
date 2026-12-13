@@ -13,14 +13,15 @@ inline std::atomic<std::uint64_t> confirmed{}, captured{};
 inline std::atomic<std::uint64_t> session{};
 inline std::atomic<bool> display{};
 inline std::atomic<bool> composed{};
+inline std::atomic<bool> p2_aiming{};
 inline std::atomic<std::uint64_t> heartbeat{};
 inline std::atomic<std::uint64_t> presents{};
 
 struct MenuFrame {
     std::uint32_t revision, selected;
-    std::array<std::array<char, 80>, 5> lines;
+    std::array<std::array<char, 80>, 7> lines;
 };
-static_assert(sizeof(MenuFrame) == 408);
+static_assert(sizeof(MenuFrame) == 568);
 
 using ReadMenu = int (*)(MenuFrame*, std::uint32_t);
 inline ReadMenu read_menu{};

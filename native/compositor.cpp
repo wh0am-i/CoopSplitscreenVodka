@@ -21,7 +21,7 @@ using Microsoft::WRL::ComPtr;
 constexpr char shader[] = R"(
 Texture2D<float4> Scene : register(t0);
 SamplerState SceneSampler : register(s0);
-cbuffer Crop : register(b0) { float VerticalScale; };
+cbuffer Crop : register(b0) { float VerticalScale; uint Reticle; };
 struct Raster { float4 position : SV_Position; float2 uv : TEXCOORD0; };
 Raster vs(uint id : SV_VertexID) {
     Raster p;
@@ -30,6 +30,11 @@ Raster vs(uint id : SV_VertexID) {
     return p;
 }
 float4 ps(Raster p) : SV_Target {
+    const float2 center = abs(p.uv - 0.5);
+    if (Reticle && ((center.x < 0.005 && center.y < 0.020 && center.y > 0.008) ||
+                    (center.y < 0.006 && center.x < 0.012 && center.x > 0.004))) {
+        return float4(0.4, 1, 0.86, 1);
+    }
     return Scene.Sample(SceneSampler, float2(p.uv.x, 0.5 + (p.uv.y - 0.5) * VerticalScale));
 }
 )";
@@ -78,7 +83,7 @@ public:
         params[0].DescriptorTable = {1, &range};
         params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
         params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-        params[1].Constants = {0, 0, 1};
+        params[1].Constants = {0, 0, 2};
         params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
         D3D12_STATIC_SAMPLER_DESC sampler{};
         sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
@@ -147,7 +152,7 @@ public:
         for (unsigned side = 0; side < 2; ++side) {
             const auto slice = horizontal(h, side);
             draw(list, side, {0, LONG(slice.top), LONG(w), LONG(slice.top + slice.height)},
-                 float(slice.height) / float(h));
+                 float(slice.height) / float(h), side == 1 && p2_aiming.load());
         }
         return true;
     }
@@ -245,7 +250,7 @@ private:
         list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     }
 
-    void draw(ID3D12GraphicsCommandList& list, unsigned slot, D3D12_RECT area, float crop) {
+    void draw(ID3D12GraphicsCommandList& list, unsigned slot, D3D12_RECT area, float crop, bool reticle = false) {
         const D3D12_VIEWPORT viewport{float(area.left), float(area.top), float(area.right - area.left),
             float(area.bottom - area.top), 0.0f, 1.0f};
         auto resource = heap_->GetGPUDescriptorHandleForHeapStart();
@@ -254,6 +259,7 @@ private:
         list.RSSetScissorRects(1, &area);
         list.SetGraphicsRootDescriptorTable(0, resource);
         list.SetGraphicsRoot32BitConstants(1, 1, &crop, 0);
+        list.SetGraphicsRoot32BitConstant(1, reticle ? 1u : 0u, 1);
         list.DrawInstanced(3, 1, 0, 0);
     }
 
@@ -438,7 +444,7 @@ int main() {
     const auto* bottom = pixel(16, 12);
     const auto* box = pixel(6, 5);
     const bool separate = top[0] > 240 && top[2] < 15 && bottom[0] < 15 && bottom[2] > 240;
-    const bool menu_composited = box[0] == 20 && box[1] == 25 && box[2] == 34;
+    const bool menu_composited = box[0] == 12 && box[1] == 8 && box[2] == 25;
     const D3D12_RANGE unchanged{0, 0};
     readback->Unmap(0, &unchanged);
     return separate && menu_composited ? 0 : 14;

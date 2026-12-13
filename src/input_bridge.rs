@@ -19,8 +19,8 @@ use windows_sys::Win32::{
 };
 
 pub const ENVIRONMENT_KEY: &str = "COOP_SPLITSCREEN_VODKA_INPUT";
-const NAME_PREFIX: &str = "Local\\CoopSplitscreenVodka.Input.v3.";
-const MAGIC: u32 = u32::from_le_bytes(*b"CSV3");
+const NAME_PREFIX: &str = "Local\\CoopSplitscreenVodka.Input.v4.";
+const MAGIC: u32 = u32::from_le_bytes(*b"CSV4");
 const STALE_AFTER_MS: u64 = 750;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -48,7 +48,7 @@ pub struct InputFrame {
 
 const _: () = assert!(size_of::<InputFrame>() == 72);
 
-const MENU_LINES: usize = 5;
+const MENU_LINES: usize = 7;
 const MENU_LINE_BYTES: usize = 80;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,7 +73,7 @@ impl MenuFrame {
     }
 }
 
-const _: () = assert!(size_of::<MenuFrame>() == 408);
+const _: () = assert!(size_of::<MenuFrame>() == 568);
 
 #[repr(C)]
 struct Page {
@@ -88,6 +88,7 @@ struct Page {
     menu_sequence: AtomicU32,
     menu_selected: AtomicU32,
     menu_lines: [[AtomicU32; MENU_LINE_BYTES / 4]; MENU_LINES],
+    p2_loadout: AtomicU64,
 }
 
 fn pack(input: PlayerInput) -> [u32; 4] {
@@ -183,6 +184,11 @@ impl Publisher {
     pub fn route_ready(&self) -> bool { self.view.page().route_ready.load(SeqCst) != 0 }
 
     pub fn menu_key(&self) -> u32 { self.view.page().menu_key.load(SeqCst) }
+
+    pub fn p2_loadout(&self) -> (u32, u32) {
+        let value = self.view.page().p2_loadout.load(SeqCst);
+        (value as u32, (value >> 32) as u32)
+    }
 
     pub fn publish_menu(&mut self, frame: MenuFrame) {
         if self.menu == frame { return; }
@@ -306,6 +312,10 @@ impl Reply {
     }
 
     pub fn toggle_menu(&self) { self.0.page().menu_key.fetch_add(1, SeqCst); }
+
+    pub fn publish_loadout(&self, money: u32, ammo: u32) {
+        self.0.page().p2_loadout.store(u64::from(money) | (u64::from(ammo) << 32), SeqCst);
+    }
 }
 
 #[cfg(test)]
@@ -416,7 +426,7 @@ mod tests {
 
         let mut publisher = Publisher::create().unwrap();
         publisher.publish(true, players);
-        publisher.publish_menu(MenuFrame::open(1, ["P1 device", "P2 device", "Add", "Single view", ""]));
+        publisher.publish_menu(MenuFrame::open(1, ["P1 device", "P2 device", "Add", "", "", "Single view", ""]));
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--ignored", "--exact", "input_bridge::tests::native_module_reads_input_from_another_process"])
             .env(ENVIRONMENT_KEY, publisher.name())

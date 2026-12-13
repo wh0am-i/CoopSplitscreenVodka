@@ -48,24 +48,29 @@ std::vector<std::uint32_t> MenuBitmap(const MenuFrame& menu) {
         OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH, L"Segoe UI");
     const auto old_font = SelectObject(canvas, title ? title : GetStockObject(DEFAULT_GUI_FONT));
 
-    constexpr auto white = RGB(239, 244, 248);
-    constexpr auto muted = RGB(176, 192, 205);
-    constexpr auto accent = RGB(109, 219, 204);
-    fill(canvas, {0, 0, menu_width, menu_height}, RGB(20, 25, 34));
-    fill(canvas, {0, 0, 4, menu_height}, RGB(74, 208, 188));
-    fill(canvas, {4, 0, menu_width, 50}, RGB(29, 38, 48));
+    constexpr auto white = RGB(241, 242, 255);
+    constexpr auto muted = RGB(178, 173, 211);
+    constexpr auto accent = RGB(65, 255, 230);
+    constexpr auto hot = RGB(255, 63, 211);
+    fill(canvas, {0, 0, menu_width, menu_height}, RGB(12, 8, 25));
+    fill(canvas, {0, 0, menu_width, 51}, RGB(27, 12, 54));
+    fill(canvas, {0, 0, 3, menu_height}, hot);
+    fill(canvas, {3, 49, menu_width, 51}, accent);
     SetBkMode(canvas, TRANSPARENT);
-    label(canvas, 12, L"Local Co-op", -1, white);
+    label(canvas, 12, L"Local Co-op", -1, accent);
     SelectObject(canvas, body ? body : GetStockObject(DEFAULT_GUI_FONT));
-    for (unsigned row = 0; row < 3; ++row) {
+    for (unsigned row = 0; row < 5; ++row) {
         const int y = 60 + 32 * row;
-        if (menu.selected == row + 1) fill(canvas, {14, y - 3, menu_width - 12, y + 25}, RGB(43, 65, 78));
-        label(canvas, y, menu.lines[row], white);
+        if (menu.selected == row + 1) {
+            fill(canvas, {12, y - 3, menu_width - 12, y + 25}, RGB(61, 14, 75));
+            fill(canvas, {12, y - 3, 15, y + 25}, hot);
+        }
+        label(canvas, y, menu.lines[row], menu.selected == row + 1 ? accent : white);
     }
-    label(canvas, 163, menu.lines[3], accent);
-    label(canvas, 186, menu.lines[4], muted);
-    label(canvas, 218, L"Arrows / D-pad: navigate or change device", -1, muted);
-    label(canvas, 242, L"Enter / A: select    F8 / Esc / B: close", -1, muted);
+    label(canvas, 226, menu.lines[5], accent);
+    label(canvas, 248, menu.lines[6], muted);
+    label(canvas, 281, L"Arrows / D-pad: navigate or change option", -1, muted);
+    label(canvas, 305, L"Enter / A: select    F8 / Esc / B: close", -1, muted);
     GdiFlush();
     std::vector<std::uint32_t> pixels(menu_width * menu_height);
     std::memcpy(pixels.data(), bits, pixels.size() * sizeof(pixels[0]));

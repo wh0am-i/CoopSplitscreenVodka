@@ -9,7 +9,7 @@
 
 namespace coop {
 inline constexpr unsigned menu_width = 512;
-inline constexpr unsigned menu_height = 270;
+inline constexpr unsigned menu_height = 334;
 
 // GDI rasterizes text into memory. The menu is then uploaded and drawn by
 // the in-game D3D12 callback, with no menu HWND or desktop compositing.

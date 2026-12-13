@@ -7,7 +7,7 @@ if(NOT EXISTS "${SHVI_SDK}/shvi/shvi.h")
 endif()
 
 enable_testing()
-add_library(coop_story SHARED story.cpp compositor.cpp menu_bitmap.cpp)
+add_library(coop_story SHARED story.cpp compositor.cpp menu_bitmap.cpp player_profile.cpp)
 target_compile_features(coop_story PRIVATE cxx_std_20)
 target_compile_definitions(coop_story PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_include_directories(coop_story PRIVATE "${SHVI_SDK}")
