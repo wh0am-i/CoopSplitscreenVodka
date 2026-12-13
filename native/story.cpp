@@ -27,6 +27,7 @@ struct InputFrame {
 static_assert(sizeof(InputFrame) == 72);
 using ReadInputs = int (*)(InputFrame*, std::uint32_t);
 using ReportStatus = void (*)(std::uint16_t, std::uint16_t);
+using ToggleMenu = void (*)();
 
 enum class Status : std::uint16_t {
     Idle = 1, Adding, Preparing, Split, Removing, NeedStory,
@@ -38,6 +39,9 @@ constexpr auto kPedModel = 0xF9B2513AFA3DB54Cull;  // cs_abel, a separate model
 constexpr auto kCameraType = 0x019286A9u;          // default_scripted_camera
 ReadInputs read_inputs{};
 ReportStatus report_status{};
+ToggleMenu toggle_menu{};
+std::atomic<bool> event_key_held{};
+std::atomic<std::uint64_t> last_menu_press{};
 const std::uint8_t* game_image{};
 
 coop::Point point(Vec3 v) { return {v.x, v.y, v.z}; }
@@ -65,7 +69,22 @@ bool find_input_module() {
     if (!module) return false;
     read_inputs = reinterpret_cast<ReadInputs>(GetProcAddress(module, "coop_splitscreen_vodka_read_inputs_v1"));
     report_status = reinterpret_cast<ReportStatus>(GetProcAddress(module, "coop_splitscreen_vodka_report_story_v1"));
-    return read_inputs && report_status;
+    coop::read_menu = reinterpret_cast<coop::ReadMenu>(GetProcAddress(module, "coop_splitscreen_vodka_read_menu_v1"));
+    toggle_menu = reinterpret_cast<ToggleMenu>(GetProcAddress(module, "coop_splitscreen_vodka_toggle_menu_v1"));
+    return read_inputs && report_status && coop::read_menu && toggle_menu;
+}
+
+void menu_press() {
+    const auto now = GetTickCount64();
+    auto last = last_menu_press.load();
+    // The window event and the present-time poll can see the same press.
+    if (now < last || now - last < 150 || !last_menu_press.compare_exchange_strong(last, now)) return;
+    toggle_menu();
+    log("split: F8 received by game module");
+}
+
+void on_key(std::uint32_t vk, int down, void*) {
+    if (vk == VK_F8 && !event_key_held.exchange(down != 0) && down) menu_press();
 }
 
 class PlayerTwo {
@@ -293,6 +312,14 @@ void script(void*) {
         publish(last_command, p2.status());
     }
 }
+void poll_menu_input() {
+    static bool was_down = false;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+    const bool down = pid == GetCurrentProcessId() && GetAsyncKeyState(VK_F8) < 0;
+    if (down && !was_down) menu_press();
+    was_down = down;
+}
 }
 
 extern "C" SHVI_PLUGIN_EXPORT int shvi_plugin_load(const shvi_api* api) {
@@ -309,6 +336,7 @@ extern "C" SHVI_PLUGIN_EXPORT int shvi_plugin_load(const shvi_api* api) {
         log("split: input ABI export unavailable");
         return SHVI_E_NOT_READY;
     }
+    coop::poll_menu_key = poll_menu_input;
     for (const char* name : {
         "PLAYER_PED_ID", "DOES_ENTITY_EXIST", "GET_ENTITY_COORDS", "GET_ENTITY_FORWARD_VECTOR",
         "GET_ENTITY_HEADING", "IS_GAMEPLAY_CAM_RENDERING", "CREATE_CAMERA", "SET_CAM_ACTIVE",
@@ -329,6 +357,9 @@ extern "C" SHVI_PLUGIN_EXPORT int shvi_plugin_load(const shvi_api* api) {
     if (registered != SHVI_OK) {
         api->present_unregister(coop::Present, nullptr);
         return registered;
+    }
+    if (api->keyboard_register(on_key, nullptr) != SHVI_OK) {
+        log("split: using present-time F8 input");
     }
     return SHVI_OK;
 }

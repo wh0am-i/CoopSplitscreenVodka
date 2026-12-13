@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "dual_view.hpp"
+#include "menu_bitmap.hpp"
 #include "story_state.hpp"
 
 #include <windows.h>
@@ -11,6 +12,7 @@
 
 #include <array>
 #include <cstdio>
+#include <cstring>
 
 namespace coop {
 namespace {
@@ -62,31 +64,13 @@ struct View {
 class Compositor {
 public:
     bool initialize(ID3D12Device* device, const D3D12_RESOURCE_DESC& back) {
-        constexpr UINT descriptor_count = 2;
+        constexpr UINT descriptor_count = 3;
         D3D12_DESCRIPTOR_HEAP_DESC descriptors{};
         descriptors.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         descriptors.NumDescriptors = descriptor_count;
         descriptors.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
         if (FAILED(device->CreateDescriptorHeap(&descriptors, IID_PPV_ARGS(&heap_)))) return false;
         stride_ = device->GetDescriptorHandleIncrementSize(descriptors.Type);
-
-        auto scene = back;
-        scene.Flags = D3D12_RESOURCE_FLAG_NONE;
-        D3D12_HEAP_PROPERTIES properties{};
-        properties.Type = D3D12_HEAP_TYPE_DEFAULT;
-        properties.CreationNodeMask = properties.VisibleNodeMask = 1;
-        D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
-        srv.Format = scene.Format;
-        srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-        srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        srv.Texture2D.MipLevels = 1;
-        auto cpu = heap_->GetCPUDescriptorHandleForHeapStart();
-        for (auto& view : views_) {
-            if (FAILED(device->CreateCommittedResource(&properties, D3D12_HEAP_FLAG_NONE, &scene,
-                D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&view.texture)))) return false;
-            device->CreateShaderResourceView(view.texture.Get(), &srv, cpu);
-            cpu.ptr += stride_;
-        }
 
         D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0};
         D3D12_ROOT_PARAMETER params[2]{};
@@ -126,7 +110,7 @@ public:
         pipe.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
         pipe.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
         pipe.NumRenderTargets = 1;
-        pipe.RTVFormats[0] = scene.Format;
+        pipe.RTVFormats[0] = back.Format;
         pipe.SampleMask = UINT_MAX;
         pipe.SampleDesc.Count = 1;
         if (FAILED(device->CreateGraphicsPipelineState(&pipe, IID_PPV_ARGS(&pipeline_)))) return false;
@@ -142,8 +126,9 @@ public:
 
     void clear() { for (auto& view : views_) view.fresh = false; }
 
-    void capture(ID3D12GraphicsCommandList& list, ID3D12Resource* back, unsigned side) {
+    bool capture(ID3D12GraphicsCommandList& list, ID3D12Resource* back, unsigned side) {
         auto& view = views_[side];
+        if (!view.texture && !create_texture(view.texture, dimensions_, side)) return false;
         if (view.initialized) transition(list, view.texture.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
             D3D12_RESOURCE_STATE_COPY_DEST);
         transition(list, back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -151,35 +136,132 @@ public:
         transition(list, back, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
         transition(list, view.texture.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         view.fresh = view.initialized = true;
+        return true;
     }
 
     bool compose(ID3D12GraphicsCommandList& list) {
         if (!views_[0].fresh || !views_[1].fresh) return false;
         const auto w = static_cast<UINT>(dimensions_.Width);
         const auto h = dimensions_.Height;
+        bind(list);
+        for (unsigned side = 0; side < 2; ++side) {
+            const auto slice = horizontal(h, side);
+            draw(list, side, {0, LONG(slice.top), LONG(w), LONG(slice.top + slice.height)},
+                 float(slice.height) / float(h));
+        }
+        return true;
+    }
+
+    bool draw_menu(ID3D12GraphicsCommandList& list, const MenuFrame& menu, unsigned back_index) {
+        if (!menu_ready_ || menu_revision_ != menu.revision) {
+            if (!upload_menu(list, menu, back_index)) return false;
+            menu_revision_ = menu.revision;
+            menu_ready_ = true;
+        }
+        const auto w = float(dimensions_.Width), h = float(dimensions_.Height);
+        const float scale = std::min({h / 900.0f, w * 0.95f / menu_width, h * 0.92f / menu_height});
+        const LONG margin = LONG(h * 0.025f);
+        bind(list);
+        draw(list, 2, {margin, margin, margin + std::max(1L, LONG(menu_width * scale)),
+            margin + std::max(1L, LONG(menu_height * scale))}, 1.0f);
+        return true;
+    }
+
+private:
+    bool create_texture(ComPtr<ID3D12Resource>& texture, D3D12_RESOURCE_DESC desc, unsigned slot) {
+        desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+        D3D12_HEAP_PROPERTIES properties{};
+        properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+        properties.CreationNodeMask = properties.VisibleNodeMask = 1;
+        if (FAILED(device_->CreateCommittedResource(&properties, D3D12_HEAP_FLAG_NONE, &desc,
+            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&texture)))) return false;
+        D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+        srv.Format = desc.Format;
+        srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srv.Texture2D.MipLevels = 1;
+        auto descriptor = heap_->GetCPUDescriptorHandleForHeapStart();
+        descriptor.ptr += slot * stride_;
+        device_->CreateShaderResourceView(texture.Get(), &srv, descriptor);
+        return true;
+    }
+
+    bool upload_menu(ID3D12GraphicsCommandList& list, const MenuFrame& menu, unsigned back_index) {
+        if (back_index >= uploads_.size()) return false;
+        const auto pixels = MenuBitmap(menu);
+        if (pixels.empty()) return false;
+        constexpr UINT row_pitch = menu_width * sizeof(std::uint32_t);
+        static_assert(row_pitch % D3D12_TEXTURE_DATA_PITCH_ALIGNMENT == 0);
+        constexpr UINT64 bytes = row_pitch * menu_height;
+        if (!menu_) {
+            D3D12_RESOURCE_DESC image{};
+            image.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            image.Width = menu_width;
+            image.Height = menu_height;
+            image.DepthOrArraySize = image.MipLevels = 1;
+            image.SampleDesc.Count = 1;
+            image.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            if (!create_texture(menu_, image, 2)) return false;
+        }
+        // The SDK waits on this back buffer's fence before invoking us.
+        auto& upload = uploads_[back_index];
+        if (!upload) {
+            D3D12_RESOURCE_DESC buffer{};
+            buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            buffer.Width = bytes;
+            buffer.Height = buffer.DepthOrArraySize = buffer.MipLevels = 1;
+            buffer.SampleDesc.Count = 1;
+            buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            D3D12_HEAP_PROPERTIES properties{};
+            properties.Type = D3D12_HEAP_TYPE_UPLOAD;
+            properties.CreationNodeMask = properties.VisibleNodeMask = 1;
+            if (FAILED(device_->CreateCommittedResource(&properties, D3D12_HEAP_FLAG_NONE, &buffer,
+                D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&upload)))) return false;
+        }
+        void* staging = nullptr;
+        const D3D12_RANGE no_read{0, 0};
+        if (FAILED(upload->Map(0, &no_read, &staging))) return false;
+        std::memcpy(staging, pixels.data(), bytes);
+        upload->Unmap(0, nullptr);
+
+        D3D12_TEXTURE_COPY_LOCATION source{}, destination{};
+        source.pResource = upload.Get();
+        source.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        source.PlacedFootprint.Footprint = {DXGI_FORMAT_B8G8R8A8_UNORM, menu_width, menu_height, 1, row_pitch};
+        destination.pResource = menu_.Get();
+        destination.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        if (menu_ready_) transition(list, menu_.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_COPY_DEST);
+        list.CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
+        transition(list, menu_.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        return true;
+    }
+
+    void bind(ID3D12GraphicsCommandList& list) {
         ID3D12DescriptorHeap* heaps[] = {heap_.Get()};
         list.SetDescriptorHeaps(1, heaps);
         list.SetGraphicsRootSignature(root_.Get());
         list.SetPipelineState(pipeline_.Get());
         list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        auto resource = heap_->GetGPUDescriptorHandleForHeapStart();
-        for (unsigned side = 0; side < 2; ++side) {
-            const auto slice = horizontal(h, side);
-            D3D12_VIEWPORT viewport{0.0f, float(slice.top), float(w), float(slice.height), 0.0f, 1.0f};
-            const D3D12_RECT scissor{0, LONG(slice.top), LONG(w), LONG(slice.top + slice.height)};
-            const float vertical_crop = float(slice.height) / float(h);
-            list.RSSetViewports(1, &viewport);
-            list.RSSetScissorRects(1, &scissor);
-            list.SetGraphicsRootDescriptorTable(0, resource);
-            list.SetGraphicsRoot32BitConstants(1, 1, &vertical_crop, 0);
-            list.DrawInstanced(3, 1, 0, 0);
-            resource.ptr += stride_;
-        }
-        return true;
     }
 
-private:
+    void draw(ID3D12GraphicsCommandList& list, unsigned slot, D3D12_RECT area, float crop) {
+        const D3D12_VIEWPORT viewport{float(area.left), float(area.top), float(area.right - area.left),
+            float(area.bottom - area.top), 0.0f, 1.0f};
+        auto resource = heap_->GetGPUDescriptorHandleForHeapStart();
+        resource.ptr += slot * stride_;
+        list.RSSetViewports(1, &viewport);
+        list.RSSetScissorRects(1, &area);
+        list.SetGraphicsRootDescriptorTable(0, resource);
+        list.SetGraphicsRoot32BitConstants(1, 1, &crop, 0);
+        list.DrawInstanced(3, 1, 0, 0);
+    }
+
     std::array<View, 2> views_{};
+    std::array<ComPtr<ID3D12Resource>, DXGI_MAX_SWAP_CHAIN_BUFFERS> uploads_{};
+    ComPtr<ID3D12Resource> menu_;
+    std::uint32_t menu_revision_{};
+    bool menu_ready_{};
     ComPtr<ID3D12DescriptorHeap> heap_;
     ComPtr<ID3D12RootSignature> root_;
     ComPtr<ID3D12PipelineState> pipeline_;
@@ -194,15 +276,20 @@ void Present(const shvi_present_info* info, void*) {
     // or a new swap chain. The snapshot textures live on that same queue.
     static Compositor compositor;
     static CaptureGate gate;
+    static IDXGISwapChain3* observed_chain{};
     static std::uint64_t observed_session{};
-    static bool reported{}, active{};
-    if (!display.load() || GetTickCount64() - heartbeat.load() > 750) {
+    static bool reported{}, active{}, menu_drawn{};
+    if (!info || !info->swap_chain || !info->device || !info->command_list || info->height < 2) return;
+    if (poll_menu_key) poll_menu_key();
+    MenuFrame menu{};
+    const bool menu_open = read_menu && read_menu(&menu, sizeof(menu)) && menu.selected != 0;
+    const bool want_split = display.load() && GetTickCount64() - heartbeat.load() <= 750;
+    if (!want_split) {
         composed.store(false);
         if (active) { gate.reset(); compositor.clear(); active = false; }
-        return;
     }
-    active = true;
-    if (!info || !info->swap_chain || !info->device || !info->command_list || info->height < 2) return;
+    if (!menu_open) menu_drawn = false;
+    if (!want_split && !menu_open) return;
     const auto session_tag = session.load();
     if (session_tag != observed_session) {
         observed_session = session_tag;
@@ -219,7 +306,7 @@ void Present(const shvi_present_info* info, void*) {
     if (FAILED(chain->GetBuffer(info->back_buffer_index, IID_PPV_ARGS(&back)))) return;
     const auto desc = back->GetDesc();
     if (desc.SampleDesc.Count != 1 || desc.Height != info->height || desc.Width != info->width) return;
-    if (!compositor.matches(device, desc)) {
+    if (chain != observed_chain || !compositor.matches(device, desc)) {
         Compositor next;
         if (!next.initialize(device, desc)) {
             if (!reported) diagnostic("split: could not initialize D3D12 composition");
@@ -227,19 +314,27 @@ void Present(const shvi_present_info* info, void*) {
             return;
         }
         compositor = std::move(next);
+        observed_chain = chain;
         gate.require_another_frame();
     }
-    const auto ticket = confirmed.load();
-    if (gate.ready(ticket) && confirmed.load() == ticket) {
-        compositor.capture(list, back.Get(), static_cast<unsigned>(ticket & 1));
-        gate.captured();
-        captured.store(ticket);
+    if (want_split) {
+        active = true;
+        const auto ticket = confirmed.load();
+        if (gate.ready(ticket) && confirmed.load() == ticket &&
+            compositor.capture(list, back.Get(), static_cast<unsigned>(ticket & 1))) {
+            gate.captured();
+            captured.store(ticket);
+        }
+        const bool drew = compositor.compose(list);
+        composed.store(drew);
+        if (drew && !reported) {
+            diagnostic("split: horizontal output has independent P1 and P2 captures");
+            reported = true;
+        }
     }
-    const bool drew = compositor.compose(list);
-    composed.store(drew);
-    if (drew && !reported) {
-        diagnostic("split: horizontal output has independent P1 and P2 captures");
-        reported = true;
+    if (menu_open && compositor.draw_menu(list, menu, info->back_buffer_index) && !menu_drawn) {
+        diagnostic("split: F8 menu drawn into the game back buffer");
+        menu_drawn = true;
     }
 }
 }
@@ -286,12 +381,15 @@ int main() {
     coop::Compositor split;
     if (!split.initialize(device.Get(), target)) return 4;
     constexpr float red[]{1, 0, 0, 1}, blue[]{0, 0, 1, 1};
+    coop::MenuFrame menu{2, 1, {}};
+    if (!split.draw_menu(*list.Get(), menu, 0)) return 15;
     list->ClearRenderTargetView(handle, red, 0, nullptr);
-    split.capture(*list.Get(), back.Get(), 0);
+    if (!split.capture(*list.Get(), back.Get(), 0)) return 16;
     if (split.compose(*list.Get())) return 5;
     list->ClearRenderTargetView(handle, blue, 0, nullptr);
-    split.capture(*list.Get(), back.Get(), 1);
+    if (!split.capture(*list.Get(), back.Get(), 1)) return 17;
     if (!split.compose(*list.Get())) return 6;
+    if (!split.draw_menu(*list.Get(), menu, 0)) return 18;
 
     UINT64 length = 0;
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
@@ -332,14 +430,16 @@ int main() {
     void* bytes{};
     D3D12_RANGE range{0, static_cast<SIZE_T>(length)};
     if (FAILED(readback->Map(0, &range, &bytes))) return 13;
-    const auto pixel = [&](unsigned row) {
-        return static_cast<const std::uint8_t*>(bytes) + footprint.Offset + row * footprint.Footprint.RowPitch + 16 * 4;
+    const auto pixel = [&](unsigned x, unsigned y) {
+        return static_cast<const std::uint8_t*>(bytes) + footprint.Offset + y * footprint.Footprint.RowPitch + x * 4;
     };
-    const auto* top = pixel(11);
-    const auto* bottom = pixel(12);
+    const auto* top = pixel(16, 11);
+    const auto* bottom = pixel(16, 12);
+    const auto* box = pixel(6, 5);
     const bool separate = top[0] > 240 && top[2] < 15 && bottom[0] < 15 && bottom[2] > 240;
+    const bool menu_composited = box[0] == 20 && box[1] == 25 && box[2] == 34;
     const D3D12_RANGE unchanged{0, 0};
     readback->Unmap(0, &unchanged);
-    return separate ? 0 : 14;
+    return separate && menu_composited ? 0 : 14;
 }
 #endif

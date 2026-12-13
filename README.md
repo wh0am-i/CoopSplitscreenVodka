@@ -10,7 +10,7 @@ As escolhas ficam em `runtime/paths.local.json`, ignorado pelo Git. O launcher a
 
 Use `Play-CoopSplitscreenVodka.bat --check` para conferir executável, argumentos, cache, DLL e ScriptHook sem abrir o jogo. O BAT sem argumentos carrega o protótipo horizontal, mas inicia sem P2. O log deve indicar `Mod CoopSplitscreenVodka-<build> loaded`.
 
-No jogo em janela ou sem bordas, pressione **F8** para abrir o menu do cooperativo. Use as setas ou o direcional para navegar e Enter ou A para confirmar. Cada jogador pode usar teclado/mouse ou um dos quatro slots XInput. O menu lista os dispositivos conectados e impede atribuir o mesmo dispositivo aos dois jogadores. As escolhas ficam em `runtime/controllers.local.json`, ignorado pelo Git.
+No Modo História, pressione **F8** para abrir o menu do cooperativo dentro da imagem do jogo. Use as setas ou o direcional para navegar e Enter ou A para confirmar. Cada jogador pode usar teclado/mouse ou um dos quatro slots XInput. O menu lista os dispositivos conectados e impede atribuir o mesmo dispositivo aos dois jogadores. As escolhas ficam em `runtime/controllers.local.json`, ignorado pelo Git.
 
 O adaptador apresenta apenas a entrada do P1 ao VODKA. O módulo de história recebe a entrada do P2 separadamente. Controles que o Windows expõe apenas por HID ou SDL precisam aparecer como XInput para serem usados nesta build.
 

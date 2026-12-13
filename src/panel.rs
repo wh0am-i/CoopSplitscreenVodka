@@ -7,7 +7,7 @@ use crate::{
     keyboard,
     menu::Menu,
 };
-use coop_splitscreen_vodka::input_bridge::{ENVIRONMENT_KEY, PlayerInput, Publisher};
+use coop_splitscreen_vodka::input_bridge::{ENVIRONMENT_KEY, MenuFrame, PlayerInput, Publisher};
 use std::{
     cell::Cell,
     fs::File,
@@ -26,7 +26,7 @@ use windows_sys::{
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             Input::{
-                KeyboardAndMouse::{GetAsyncKeyState, VK_F8, VK_F11, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE},
+                KeyboardAndMouse::{GetAsyncKeyState, VK_F11, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE},
                 XboxController::{
                     XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_DPAD_DOWN,
                     XINPUT_GAMEPAD_DPAD_LEFT, XINPUT_GAMEPAD_DPAD_RIGHT, XINPUT_GAMEPAD_DPAD_UP,
@@ -57,7 +57,6 @@ struct Snapshot {
     height: i32,
     players: [PlayerInput; 4],
     story: StoryState,
-    menu: Menu,
 }
 
 thread_local! {
@@ -81,7 +80,6 @@ fn host_client(process: u32) -> Option<ClientArea> {
         if hwnd.is_null()
             || GetWindowThreadProcessId(hwnd, &mut owner) == 0
             || owner != process
-            || !GetWindow(hwnd, GW_OWNER).is_null()
             || IsIconic(hwnd) != 0
             || GetClientRect(hwnd, &mut client) == 0
             || ClientToScreen(hwnd, &mut origin) == 0
@@ -181,37 +179,21 @@ fn paint(hwnd: HWND) {
         }
         let body = rgb(201, 216, 227);
         if let Some(snapshot) = SNAPSHOT.get() {
-            if snapshot.menu.open {
-                label(dc, 49, "LOCAL CO-OP", rgb(109, 219, 204));
-                for (i, entry) in snapshot.menu.entries().iter().enumerate() {
-                    let y = 76 + i as i32 * 28;
-                    let selected = i == snapshot.menu.row;
-                    if selected {
-                        fill(dc, RECT { left: 12, top: y - 3, right: WIDTH - 12, bottom: y + 23 }, rgb(43, 65, 78));
-                    }
-                    label(dc, y, &format!("{} {}", if selected { ">" } else { " " }, entry), body);
-                }
-                label(dc, 178, snapshot.menu.label(), rgb(109, 219, 204));
-                label(dc, 200, &snapshot.menu.connected_devices(), body);
-                label(dc, 224, "Arrows / D-pad: navigate or change device", body);
-                label(dc, 245, "Enter / A: select    F8 / Esc / B: close", body);
-            } else {
-                label(dc, 47, concat!("Build  ", env!("COOP_BUILD_ID")), body);
-                label(dc, 67, &format!("Window client  {} × {}", snapshot.width, snapshot.height), body);
-                label(dc, 87, &format!("Story state  {}", snapshot.story.label()), body);
-                for (i, player) in snapshot.players.iter().enumerate() {
-                    let entry = match (player.slot, player.connected) {
-                        (0, _) => device_label(0),
-                        (slot, 0) => format!("{}   Disconnected", device_label(slot)),
-                        (slot, _) => format!(
-                            "{}   Move {:+6}, {:+6}   Buttons {:04X}",
-                            device_label(slot), player.left_x, player.left_y, player.buttons,
-                        ),
-                    };
-                    label(dc, 113 + i as i32 * 22, &format!("P{}   {entry}", i + 1), body);
-                }
-                label(dc, 214, "F11  Close diagnostics | F8  Co-op menu", rgb(109, 219, 204));
+            label(dc, 47, concat!("Build  ", env!("COOP_BUILD_ID")), body);
+            label(dc, 67, &format!("Window client  {} × {}", snapshot.width, snapshot.height), body);
+            label(dc, 87, &format!("Story state  {}", snapshot.story.label()), body);
+            for (i, player) in snapshot.players.iter().enumerate() {
+                let entry = match (player.slot, player.connected) {
+                    (0, _) => device_label(0),
+                    (slot, 0) => format!("{}   Disconnected", device_label(slot)),
+                    (slot, _) => format!(
+                        "{}   Move {:+6}, {:+6}   Buttons {:04X}",
+                        device_label(slot), player.left_x, player.left_y, player.buttons,
+                    ),
+                };
+                label(dc, 113 + i as i32 * 22, &format!("P{}   {entry}", i + 1), body);
             }
+            label(dc, 214, "F11  Close diagnostics | F8  Co-op menu", rgb(109, 219, 204));
         }
         if !original.is_null() {
             SelectObject(dc, original);
@@ -293,7 +275,7 @@ fn run(
 ) {
     let panel = create_window();
     match &panel {
-        Ok(_) => log(output, format_args!("co-op menu ready (F8), diagnostics (F11), build {}", env!("COOP_BUILD_ID"))),
+        Ok(_) => log(output, format_args!("diagnostics ready (F11), build {}", env!("COOP_BUILD_ID"))),
         Err(error) => log(output, format_args!("diagnostics window could not start: {error}")),
     }
     log(output, format_args!("input bridge ready; devices {}", slots.map(device_label).join(", ")));
@@ -303,6 +285,7 @@ fn run(
         log(output, format_args!("could not observe story state: {error}"));
     }
     panel_loop(window, process, running, output, slots, publisher, probe.ok(), runtime, pads);
+    publisher.publish_menu(MenuFrame::CLOSED);
     publisher.publish(false, slots.map(|slot| PlayerInput { slot, ..Default::default() }));
     if let Ok((window, module)) = panel {
         // SAFETY: both resources belong to this thread and module.
@@ -378,7 +361,8 @@ fn panel_loop(
 ) {
     let mut hotkey = ForegroundKey::default();
     let mut menu = Menu::new(slots);
-    let mut keys: [ForegroundKey; 7] = std::array::from_fn(|_| ForegroundKey::default());
+    let mut keys: [ForegroundKey; 6] = std::array::from_fn(|_| ForegroundKey::default());
+    let mut last_menu_key = 0u32;
     let mut suppress_until_release = false;
     let mut enabled = false;
     let mut shown = None;
@@ -411,35 +395,39 @@ fn panel_loop(
         if target.is_some() { menu.assign_defaults(); }
         menu.routed = publisher.route_ready();
         menu.observe(publisher.result());
-        let key_target = target.filter(|_| !window.is_null());
         let pad_buttons = pads.iter().fold(0, |held, pad| held | pad.buttons);
         let nav = [
-            (VK_F8, 0), (VK_UP, XINPUT_GAMEPAD_DPAD_UP), (VK_DOWN, XINPUT_GAMEPAD_DPAD_DOWN),
+            (VK_UP, XINPUT_GAMEPAD_DPAD_UP), (VK_DOWN, XINPUT_GAMEPAD_DPAD_DOWN),
             (VK_LEFT, XINPUT_GAMEPAD_DPAD_LEFT), (VK_RIGHT, XINPUT_GAMEPAD_DPAD_RIGHT),
             (VK_RETURN, XINPUT_GAMEPAD_A), (VK_ESCAPE, XINPUT_GAMEPAD_B),
-        ].map(|(vk, button)| key_target.map(|_| {
+        ].map(|(vk, button)| target.map(|_| {
             (unsafe { GetAsyncKeyState(i32::from(vk)) < 0 }) || pad_buttons & button != 0
         }));
-        let pressed: [bool; 7] = std::array::from_fn(|i| keys[i].pressed(nav[i]));
+        let pressed: [bool; 6] = std::array::from_fn(|i| keys[i].pressed(nav[i]));
+        let menu_key = publisher.menu_key();
         let menu_was_open = menu.open;
-        if pressed[0] {
+        if menu_key.wrapping_sub(last_menu_key) & 1 != 0 {
             menu.open = !menu.open;
         } else if menu.open {
             let previous = menu.slots;
             let previous_command = menu.command;
-            if pressed[6] { menu.open = false; }
+            if pressed[5] { menu.open = false; }
             else {
-                if pressed[1] { menu.move_row(-1); }
-                if pressed[2] { menu.move_row(1); }
-                if pressed[3] { menu.change_device(-1); }
-                if pressed[4] { menu.change_device(1); }
-                if pressed[5] { menu.activate(); }
+                if pressed[0] { menu.move_row(-1); }
+                if pressed[1] { menu.move_row(1); }
+                if pressed[2] { menu.change_device(-1); }
+                if pressed[3] { menu.change_device(1); }
+                if pressed[4] { menu.activate(); }
             }
             if previous != menu.slots || previous_command != menu.command {
                 if let Err(error) = controllers::save(runtime, menu.slots) {
                     log(output, format_args!("could not save devices locally: {error}"));
                 }
             }
+        }
+        last_menu_key = menu_key;
+        if menu_was_open != menu.open {
+            log(output, format_args!("in-game menu {}", if menu.open { "opened" } else { "closed" }));
         }
         if menu_was_open && !menu.open { suppress_until_release = true; }
         if nav.iter().all(|key| *key == Some(false)) { suppress_until_release = false; }
@@ -457,28 +445,33 @@ fn panel_loop(
         }
         players[1].reserved = menu.command;
         let frame = publisher.publish(target.is_some(), players);
+        let snapshot = if menu.open {
+            let [p1, p2, action] = menu.entries();
+            let connected = menu.connected_devices();
+            MenuFrame::open(menu.row, [&p1, &p2, &action, menu.label(), &connected])
+        } else { MenuFrame::CLOSED };
+        publisher.publish_menu(snapshot);
         // SAFETY: F11 is queried only while the VODKA child owns the foreground.
         let key = target.filter(|_| !window.is_null()).map(|_| unsafe { GetAsyncKeyState(i32::from(VK_F11)) < 0 });
         if hotkey.pressed(key) {
             enabled = !enabled;
             log(output, format_args!("diagnostics {}", if enabled { "opened" } else { "closed" }));
         }
-        if let Some(area) = target.filter(|area| (enabled || menu.open) && area.width >= WIDTH + 2 * MARGIN && area.height >= HEIGHT + 2 * MARGIN) {
+        if let Some(area) = target.filter(|area| enabled && area.width >= WIDTH + 2 * MARGIN && area.height >= HEIGHT + 2 * MARGIN) {
             let snapshot = Snapshot {
                 width: area.width,
                 height: area.height,
                 players: frame.players,
                 story,
-                menu,
             };
             let previous = SNAPSHOT.replace(Some(snapshot));
             // SAFETY: own window. Placement never activates it or captures input.
             unsafe {
-                if shown != Some((area, menu.open)) {
-                    let x = if menu.open { area.left + MARGIN } else { area.left + area.width - WIDTH - MARGIN };
+                if shown != Some(area) {
+                    let x = area.left + area.width - WIDTH - MARGIN;
                     let y = area.top + MARGIN;
                     if SetWindowPos(window, HWND_TOPMOST, x, y, WIDTH, HEIGHT, SWP_NOACTIVATE | SWP_SHOWWINDOW) != 0 {
-                        shown = Some((area, menu.open));
+                        shown = Some(area);
                     }
                 }
                 if previous != Some(snapshot) {

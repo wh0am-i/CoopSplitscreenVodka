@@ -39,20 +39,50 @@ pub unsafe extern "C" fn coop_splitscreen_vodka_read_inputs_v1(
 
 #[cfg(windows)]
 fn mapped_inputs() -> Option<input_bridge::InputFrame> {
+    session_reader()?.read()
+}
+
+#[cfg(windows)]
+fn session_reader() -> Option<&'static input_bridge::Reader> {
     use input_bridge::{ENVIRONMENT_KEY, Reader};
     static INPUT: std::sync::OnceLock<Option<Reader>> = std::sync::OnceLock::new();
     INPUT.get_or_init(|| Reader::open(&std::env::var(ENVIRONMENT_KEY).ok()?).ok())
-        .as_ref().and_then(Reader::read)
+        .as_ref()
+}
+
+#[cfg(windows)]
+fn session_reply() -> Option<&'static input_bridge::Reply> {
+    use input_bridge::{ENVIRONMENT_KEY, Reply};
+    static REPLY: std::sync::OnceLock<Option<Reply>> = std::sync::OnceLock::new();
+    REPLY.get_or_init(|| Reply::open(&std::env::var(ENVIRONMENT_KEY).ok()?).ok()).as_ref()
 }
 
 #[cfg(windows)]
 #[unsafe(no_mangle)]
 pub extern "C" fn coop_splitscreen_vodka_report_story_v1(token: u16, state: u16) {
-    use input_bridge::{ENVIRONMENT_KEY, Reply};
-    static REPLY: std::sync::OnceLock<Option<Reply>> = std::sync::OnceLock::new();
-    if let Some(reply) = REPLY.get_or_init(|| Reply::open(&std::env::var(ENVIRONMENT_KEY).ok()?).ok()) {
+    if let Some(reply) = session_reply() {
         reply.publish(token, state);
     }
+}
+
+#[cfg(windows)]
+#[unsafe(no_mangle)]
+pub extern "C" fn coop_splitscreen_vodka_toggle_menu_v1() {
+    if let Some(reply) = session_reply() { reply.toggle_menu(); }
+}
+
+/// # Safety
+/// A non-null output of the specified size must be aligned and writable.
+#[cfg(windows)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn coop_splitscreen_vodka_read_menu_v1(
+    out: *mut input_bridge::MenuFrame, bytes: u32,
+) -> i32 {
+    use input_bridge::MenuFrame;
+    if out.is_null() || bytes != size_of::<MenuFrame>() as u32 { return 0; }
+    let frame = session_reader().and_then(input_bridge::Reader::menu);
+    unsafe { out.write(frame.unwrap_or(MenuFrame::CLOSED)); }
+    i32::from(frame.is_some())
 }
 
 #[cfg(test)]

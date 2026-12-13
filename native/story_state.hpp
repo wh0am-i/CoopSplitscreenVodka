@@ -2,6 +2,7 @@
 #pragma once
 
 #include <atomic>
+#include <array>
 #include <cstdint>
 #include <shvi/shvi.h>
 
@@ -14,5 +15,14 @@ inline std::atomic<bool> display{};
 inline std::atomic<bool> composed{};
 inline std::atomic<std::uint64_t> heartbeat{};
 
+struct MenuFrame {
+    std::uint32_t revision, selected;
+    std::array<std::array<char, 80>, 5> lines;
+};
+static_assert(sizeof(MenuFrame) == 408);
+
+using ReadMenu = int (*)(MenuFrame*, std::uint32_t);
+inline ReadMenu read_menu{};
+inline void (*poll_menu_key)(){};
 void Present(const shvi_present_info*, void*);
 }

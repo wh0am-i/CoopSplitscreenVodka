@@ -291,7 +291,7 @@ fn run() -> io::Result<ExitCode> {
         println!("Launch configuration verified.");
         return Ok(ExitCode::SUCCESS);
     }
-    println!("F8: co-op menu (windowed / borderless). F11: diagnostics.");
+    println!("F8: in-game co-op menu. F11: windowed diagnostics.");
     let logs = runtime.join("logs");
     fs::create_dir_all(&logs)?;
     let time = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|error| invalid(error.to_string()))?;

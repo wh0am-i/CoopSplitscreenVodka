@@ -19,8 +19,8 @@ use windows_sys::Win32::{
 };
 
 pub const ENVIRONMENT_KEY: &str = "COOP_SPLITSCREEN_VODKA_INPUT";
-const NAME_PREFIX: &str = "Local\\CoopSplitscreenVodka.Input.v2.";
-const MAGIC: u32 = u32::from_le_bytes(*b"CSV2");
+const NAME_PREFIX: &str = "Local\\CoopSplitscreenVodka.Input.v3.";
+const MAGIC: u32 = u32::from_le_bytes(*b"CSV3");
 const STALE_AFTER_MS: u64 = 750;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -48,6 +48,33 @@ pub struct InputFrame {
 
 const _: () = assert!(size_of::<InputFrame>() == 72);
 
+const MENU_LINES: usize = 5;
+const MENU_LINE_BYTES: usize = 80;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct MenuFrame {
+    pub revision: u32,
+    pub selected: u32,
+    pub lines: [[u8; MENU_LINE_BYTES]; MENU_LINES],
+}
+
+impl MenuFrame {
+    pub const CLOSED: Self = Self { revision: 0, selected: 0, lines: [[0; MENU_LINE_BYTES]; MENU_LINES] };
+
+    pub fn open(row: usize, lines: [&str; MENU_LINES]) -> Self {
+        let mut frame = Self { selected: row as u32 + 1, ..Self::CLOSED };
+        for (text, target) in lines.into_iter().zip(&mut frame.lines) {
+            let mut size = text.len().min(MENU_LINE_BYTES - 1);
+            while !text.is_char_boundary(size) { size -= 1; }
+            target[..size].copy_from_slice(&text.as_bytes()[..size]);
+        }
+        frame
+    }
+}
+
+const _: () = assert!(size_of::<MenuFrame>() == 408);
+
 #[repr(C)]
 struct Page {
     magic: AtomicU32,
@@ -57,6 +84,10 @@ struct Page {
     players: [[AtomicU32; 4]; 4],
     result: AtomicU32,
     route_ready: AtomicU32,
+    menu_key: AtomicU32,
+    menu_sequence: AtomicU32,
+    menu_selected: AtomicU32,
+    menu_lines: [[AtomicU32; MENU_LINE_BYTES / 4]; MENU_LINES],
 }
 
 fn pack(input: PlayerInput) -> [u32; 4] {
@@ -117,6 +148,7 @@ fn clock() -> u64 {
 pub struct Publisher {
     name: String,
     view: View,
+    menu: MenuFrame,
 }
 
 impl Publisher {
@@ -138,7 +170,7 @@ impl Publisher {
         }
         let view = View::map(mapping, FILE_MAP_WRITE)?;
         view.page().magic.store(MAGIC, SeqCst);
-        Ok(Self { name, view })
+        Ok(Self { name, view, menu: MenuFrame::CLOSED })
     }
 
     pub fn name(&self) -> &str { &self.name }
@@ -149,6 +181,22 @@ impl Publisher {
     }
 
     pub fn route_ready(&self) -> bool { self.view.page().route_ready.load(SeqCst) != 0 }
+
+    pub fn menu_key(&self) -> u32 { self.view.page().menu_key.load(SeqCst) }
+
+    pub fn publish_menu(&mut self, frame: MenuFrame) {
+        if self.menu == frame { return; }
+        self.menu = frame;
+        let page = self.view.page();
+        page.menu_sequence.fetch_add(1, SeqCst);
+        page.menu_selected.store(frame.selected, SeqCst);
+        for (words, line) in page.menu_lines.iter().zip(frame.lines) {
+            for (word, bytes) in words.iter().zip(line.chunks_exact(4)) {
+                word.store(u32::from_le_bytes(bytes.try_into().unwrap()), SeqCst);
+            }
+        }
+        page.menu_sequence.fetch_add(1, SeqCst);
+    }
 
     pub fn publish(&mut self, focused: bool, players: [PlayerInput; 4]) -> InputFrame {
         let page = self.view.page();
@@ -202,6 +250,29 @@ impl Reader {
         self.read_at(clock())
     }
 
+    pub fn menu(&self) -> Option<MenuFrame> {
+        let page = self.0.page();
+        for _ in 0..3 {
+            let revision = page.menu_sequence.load(SeqCst);
+            if revision & 1 != 0 { continue; }
+            let selected = page.menu_selected.load(SeqCst);
+            let mut frame = MenuFrame { revision, selected, ..MenuFrame::CLOSED };
+            if selected != 0 {
+                for (line, words) in frame.lines.iter_mut().zip(&page.menu_lines) {
+                    for (bytes, word) in line.chunks_exact_mut(4).zip(words) {
+                        bytes.copy_from_slice(&word.load(SeqCst).to_le_bytes());
+                    }
+                }
+            }
+            if revision == page.menu_sequence.load(SeqCst) {
+                let heartbeat = page.heartbeat.load(SeqCst);
+                return (heartbeat != 0 && clock().saturating_sub(heartbeat) <= STALE_AFTER_MS)
+                    .then_some(frame);
+            }
+        }
+        None
+    }
+
     fn read_at(&self, now: u64) -> Option<InputFrame> {
         let page = self.0.page();
         for _ in 0..3 {
@@ -233,6 +304,8 @@ impl Reply {
     pub fn set_route_ready(&self, ready: bool) {
         self.0.page().route_ready.store(u32::from(ready), SeqCst);
     }
+
+    pub fn toggle_menu(&self) { self.0.page().menu_key.fetch_add(1, SeqCst); }
 }
 
 #[cfg(test)]
@@ -318,6 +391,10 @@ mod tests {
                     std::mem::transmute(lookup(c"SDL_GetGamepadButton"));
                 let report: extern "C" fn(u16, u16) =
                     std::mem::transmute(lookup(c"coop_splitscreen_vodka_report_story_v1"));
+                let read_menu: extern "C" fn(*mut MenuFrame, u32) -> i32 =
+                    std::mem::transmute(lookup(c"coop_splitscreen_vodka_read_menu_v1"));
+                let toggle_menu: extern "C" fn() =
+                    std::mem::transmute(lookup(c"coop_splitscreen_vodka_toggle_menu_v1"));
                 assert!(init(0x2000));
                 update();
                 let pad = open(1);
@@ -328,12 +405,18 @@ mod tests {
                 assert!(button(pad, 0));
                 assert!(!button(pad, 1));
                 report(5, 4);
+                let mut menu = MenuFrame::CLOSED;
+                assert_eq!(read_menu(&mut menu, size_of::<MenuFrame>() as u32), 1);
+                assert_eq!(menu.selected, 2);
+                assert_eq!(&menu.lines[1][..9], b"P2 device");
+                toggle_menu();
             }
             return;
         }
 
         let mut publisher = Publisher::create().unwrap();
         publisher.publish(true, players);
+        publisher.publish_menu(MenuFrame::open(1, ["P1 device", "P2 device", "Add", "Single view", ""]));
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--ignored", "--exact", "input_bridge::tests::native_module_reads_input_from_another_process"])
             .env(ENVIRONMENT_KEY, publisher.name())
@@ -345,5 +428,6 @@ mod tests {
         assert!(child.wait().unwrap().success());
         assert!(publisher.route_ready());
         assert_eq!(publisher.result(), (5, 4));
+        assert_eq!(publisher.menu_key(), 1);
     }
 }
