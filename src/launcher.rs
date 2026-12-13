@@ -4,7 +4,11 @@ mod setup;
 mod controllers;
 
 #[cfg(windows)]
+mod gameplay;
+#[cfg(windows)]
 mod hotkey;
+#[cfg(windows)]
+mod keyboard;
 #[cfg(windows)]
 mod panel;
 
@@ -250,7 +254,7 @@ fn run() -> io::Result<ExitCode> {
     println!("Shader replacements: {}", launch.shaders.display());
     if let Some(bindings) = &launch.bindings { println!("Bindings: {}", bindings.display()); }
     println!("Arguments: {:?}", command.get_args().collect::<Vec<_>>());
-    println!("Player XInput slots: {slots:?} (0 = unassigned)");
+    println!("Player devices: {}", slots.map(controllers::device_label).join(", "));
     if matches!(mode, Mode::Check) {
         println!("Launch configuration verified.");
         return Ok(ExitCode::SUCCESS);
@@ -262,7 +266,7 @@ fn run() -> io::Result<ExitCode> {
     let output = File::create_new(&log)?;
     println!("Log: {}", log.display());
     #[cfg(windows)]
-    let status = panel::run_game(command, output, slots)?;
+    let status = panel::run_game(command, output, &log, slots)?;
     #[cfg(not(windows))]
     let status = {
         let mut command = command;

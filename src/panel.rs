@@ -1,11 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use crate::hotkey::ForegroundKey;
+use crate::{
+    controllers::{KEYBOARD, device_label},
+    gameplay::{Probe, StoryState},
+    hotkey::ForegroundKey,
+    keyboard,
+};
 use coop_splitscreen_vodka::input_bridge::{ENVIRONMENT_KEY, PlayerInput, Publisher};
 use std::{
     cell::Cell,
     fs::File,
     io::{self, Write},
+    path::Path,
     process::{Command, ExitStatus, Stdio},
     ptr::{null, null_mut},
     sync::atomic::{AtomicBool, Ordering},
@@ -29,7 +35,7 @@ use windows_sys::{
 };
 
 const WIDTH: i32 = 408;
-const HEIGHT: i32 = 222;
+const HEIGHT: i32 = 244;
 const MARGIN: i32 = 18;
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -45,6 +51,7 @@ struct Snapshot {
     width: i32,
     height: i32,
     players: [PlayerInput; 4],
+    story: StoryState,
 }
 
 thread_local! {
@@ -164,19 +171,20 @@ fn paint(hwnd: HWND) {
         label(dc, 47, concat!("Build  ", env!("COOP_BUILD_ID")), body);
         if let Some(snapshot) = SNAPSHOT.get() {
             label(dc, 67, &format!("Window client  {} × {}", snapshot.width, snapshot.height), body);
+            label(dc, 87, &format!("Story state  {}", snapshot.story.label()), body);
             for (i, player) in snapshot.players.iter().enumerate() {
                 let entry = match (player.slot, player.connected) {
-                    (0, _) => "Unassigned".to_owned(),
-                    (slot, 0) => format!("XInput {slot}   Disconnected"),
+                    (0, _) => device_label(0),
+                    (slot, 0) => format!("{}   Disconnected", device_label(slot)),
                     (slot, _) => format!(
-                        "XInput {slot}   Move {:+6}, {:+6}   Buttons {:04X}",
-                        player.left_x, player.left_y, player.buttons,
+                        "{}   Move {:+6}, {:+6}   Buttons {:04X}",
+                        device_label(slot), player.left_x, player.left_y, player.buttons,
                     ),
                 };
-                label(dc, 93 + i as i32 * 22, &format!("P{}   {entry}", i + 1), body);
+                label(dc, 113 + i as i32 * 22, &format!("P{}   {entry}", i + 1), body);
             }
         }
-        label(dc, 192, "F11  Close diagnostics", rgb(109, 219, 204));
+        label(dc, 214, "F11  Close diagnostics", rgb(109, 219, 204));
         if !original.is_null() {
             SelectObject(dc, original);
         }
@@ -196,7 +204,13 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, message: u32, wparam: WPARAM, l
     }
 }
 
-pub(crate) fn run_game(mut command: Command, mut output: File, slots: [u8; 4]) -> io::Result<ExitStatus> {
+pub(crate) fn run_game(
+    mut command: Command,
+    mut output: File,
+    log_path: &Path,
+    slots: [u8; 4],
+) -> io::Result<ExitStatus> {
+    let log_reader = File::open(log_path);
     let mut publisher = Publisher::create()?;
     let mut child = command
         .env(ENVIRONMENT_KEY, publisher.name())
@@ -209,7 +223,10 @@ pub(crate) fn run_game(mut command: Command, mut output: File, slots: [u8; 4]) -
     thread::scope(|scope| {
         if let Err(error) = thread::Builder::new().name("coop-diagnostics".into()).spawn_scoped(
             scope,
-            || run(process, &running, &mut output, slots, &mut publisher),
+            || {
+                let probe = log_reader.and_then(|file| Probe::connect(process, file));
+                run(process, &running, &mut output, slots, &mut publisher, probe);
+            },
         ) {
             eprintln!("CoopSplitscreenVodka: diagnostics worker could not start: {error}");
         }
@@ -219,15 +236,25 @@ pub(crate) fn run_game(mut command: Command, mut output: File, slots: [u8; 4]) -
     })
 }
 
-fn run(process: u32, running: &AtomicBool, output: &mut File, slots: [u8; 4], publisher: &mut Publisher) {
+fn run(
+    process: u32,
+    running: &AtomicBool,
+    output: &mut File,
+    slots: [u8; 4],
+    publisher: &mut Publisher,
+    probe: io::Result<Probe>,
+) {
     let panel = create_window();
     match &panel {
         Ok(_) => log(output, format_args!("diagnostics ready (F11), build {}", env!("COOP_BUILD_ID"))),
         Err(error) => log(output, format_args!("diagnostics window could not start: {error}")),
     }
-    log(output, format_args!("input bridge ready; XInput slots {slots:?}"));
+    log(output, format_args!("input bridge ready; devices {}", slots.map(device_label).join(", ")));
     let window = panel.as_ref().map_or(null_mut(), |(window, _)| *window);
-    panel_loop(window, process, running, output, slots, publisher);
+    if let Err(error) = &probe {
+        log(output, format_args!("could not observe story state: {error}"));
+    }
+    panel_loop(window, process, running, output, slots, publisher, probe.ok());
     publisher.publish(false, slots.map(|slot| PlayerInput { slot, ..Default::default() }));
     if let Ok((window, module)) = panel {
         // SAFETY: both resources belong to this thread and module.
@@ -290,11 +317,21 @@ mod tests {
     }
 }
 
-fn panel_loop(window: HWND, process: u32, running: &AtomicBool, output: &mut File, slots: [u8; 4], publisher: &mut Publisher) {
+fn panel_loop(
+    window: HWND,
+    process: u32,
+    running: &AtomicBool,
+    output: &mut File,
+    slots: [u8; 4],
+    publisher: &mut Publisher,
+    mut probe: Option<Probe>,
+) {
     let mut hotkey = ForegroundKey::default();
     let mut enabled = false;
     let mut shown = None;
     let mut retry = [Instant::now(); 4];
+    let mut next_probe = Instant::now();
+    let mut story = StoryState::Unavailable;
     let mut message = MSG::default();
     while running.load(Ordering::Relaxed) {
         // SAFETY: the window and messages belong to this thread.
@@ -308,9 +345,17 @@ fn panel_loop(window: HWND, process: u32, running: &AtomicBool, output: &mut Fil
         }
         let target = host_client(process);
         let now = Instant::now();
+        if now >= next_probe && let Some(probe) = &mut probe {
+            next_probe = now + Duration::from_millis(250);
+            let state = probe.sample();
+            if story != state {
+                story = state;
+                log(output, format_args!("story state: {}", story.label()));
+            }
+        }
         let players = std::array::from_fn(|i| {
             if target.is_some() {
-                sample(slots[i], &mut retry[i], now)
+                if slots[i] == KEYBOARD { keyboard::sample() } else { sample(slots[i], &mut retry[i], now) }
             } else {
                 PlayerInput { slot: slots[i], ..Default::default() }
             }
@@ -327,6 +372,7 @@ fn panel_loop(window: HWND, process: u32, running: &AtomicBool, output: &mut Fil
                 width: area.width,
                 height: area.height,
                 players: frame.players,
+                story,
             };
             let previous = SNAPSHOT.replace(Some(snapshot));
             // SAFETY: own window. Placement never activates it or captures input.
