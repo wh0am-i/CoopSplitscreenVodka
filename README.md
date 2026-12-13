@@ -6,13 +6,13 @@ Projeto independente de multiplayer local em tela dividida para GTA VI no VODKA.
 
 Na primeira execução, `Play-CoopSplitscreenVodka.bat` pede apenas a pasta do VODKA e a pasta do jogo. Depois de salvar, continua a mesma execução. Nas próximas, usa e exibe os caminhos salvos sem perguntar novamente. Para alterar as duas pastas explicitamente, execute `Play-CoopSplitscreenVodka.bat --setup`.
 
-As escolhas ficam em `runtime/paths.local.json`, ignorado pelo Git. O launcher resolve cache, dados, shaders e opções a partir da configuração local do VODKA quando ela corresponde à mesma instalação. Configurações locais antigas são preservadas para a mesma instalação. Se não houver cache ou dados configurados, usa `runtime/cache` e `runtime/data`. Shaders e bindings são opcionais. Cada execução escreve um log em `runtime/logs`. Nenhum caminho particular, log, save ou arquivo de configuração local deve ser versionado.
+As escolhas ficam em `runtime/paths.local.json`, ignorado pelo Git. O launcher aproveita as configurações locais existentes da mesma instalação do VODKA, incluindo cache, dados e opções gráficas. Quando essas pastas não estão configuradas, procura o cache e os dados nos locais padrão do VODKA. Cada execução escreve um log em `runtime/logs`.
 
 Use `Play-CoopSplitscreenVodka.bat --check` para conferir executável, argumentos, cache, DLL e ScriptHook sem abrir o jogo. O BAT sem argumentos carrega o protótipo horizontal, mas inicia sem P2. O log deve indicar `Mod CoopSplitscreenVodka-<build> loaded`.
 
-No jogo em janela ou sem bordas, pressione **F8** para abrir o menu do cooperativo. Use as setas para navegar e escolher os dispositivos e Enter para confirmar uma ação. As atribuições de dispositivos ficam em `runtime/controllers.local.json`, ignorado pelo Git. F11 mantém o painel de diagnóstico separado.
+No jogo em janela ou sem bordas, pressione **F8** para abrir o menu do cooperativo. Use as setas ou o direcional para navegar e Enter ou A para confirmar. Cada jogador pode usar teclado/mouse ou um dos quatro slots XInput. O menu lista os dispositivos conectados e impede atribuir o mesmo dispositivo aos dois jogadores. As escolhas ficam em `runtime/controllers.local.json`, ignorado pelo Git.
 
-O menu oferece XInput 1–4 e teclado para seleção, sem duplicar um dispositivo. A ativação de P2 ainda exige P1 em um único controle XInput conectado e P2 no teclado. O host continua combinando gamepads físicos e o teclado/mouse nativo permanece desativado neste protótipo; os outros arranjos são bloqueados no momento de adicionar P2, até implementar isolamento no host. Não confunda seleção de dispositivo com roteamento nativo concluído.
+O adaptador apresenta apenas a entrada do P1 ao VODKA. O módulo de história recebe a entrada do P2 separadamente. Controles que o Windows expõe apenas por HID ou SDL precisam aparecer como XInput para serem usados nesta build.
 
 ## Compilação
 
@@ -30,25 +30,26 @@ Monte os arquivos ao lado do BAT como segue.
 Play-CoopSplitscreenVodka.bat
 runtime/
   coop-splitscreen-vodka-launcher.exe
+  host-input/SDL3.dll
   split/<build>/CoopSplitscreenVodka-<build>.dll
   split/<build>/ScriptHookVI.dll
   split/<build>/shvi/ (veja docs/split-prototype.md)
 ```
 
-O Cargo gera o executável e `coop_splitscreen_vodka.dll` em `target/release`. Use o nome indicado acima ao preparar a DLL. Cada build tem seu próprio diretório de mods para o launcher selecionar só a versão correspondente.
+O Cargo gera o executável e `coop_splitscreen_vodka.dll` em `target/release`. Copie a DLL com os dois nomes indicados. O diretório `host-input` permanece estável entre builds para evitar variar o caminho do backend na identidade do cache.
 
 ## Protótipo horizontal
 
-1. Execute o BAT normalmente, entre no Modo História com o controle do P1 e vá a uma área aberta de exploração livre.
-2. Abra F8. Selecione um controle XInput para P1 e teclado para P2; desconecte outros controles. Escolha **Add P2 / horizontal split-screen** e pressione Enter. O menu envia um pedido explícito; a confirmação da criação vem do jogo e do log do ScriptHook.
-3. A metade superior usa a câmera do P1 e a inferior segue o personagem recém-criado. Controle P2 com WASD e gire sua câmera com as setas. O protótipo alterna renderizações e mantém a última imagem de cada câmera; as metades podem mostrar instantes diferentes.
-4. Para remover P2, abra F8 e escolha **Remove P2 / restore single view**. Confirme o retorno à visão única antes de mudar dispositivos. Não é necessário F12 nem argumentos de lançamento adicionais.
+1. Abra o BAT, entre no Modo História e vá a uma área aberta de exploração livre.
+2. Abra **F8**, escolha o dispositivo de cada jogador e selecione **Add player 2**. O menu mostra a criação do P2, a preparação das câmeras e o estado da composição.
+3. Feche o menu. A metade superior usa a câmera do P1 e a inferior segue o personagem recém-criado. Use WASD e mouse ou setas no teclado, ou os analógicos no controle.
+4. Abra **F8** e selecione **Remove player 2** para voltar à visão única e liberar as atribuições para edição.
 
-O modo experimental desativa geração de quadros. O menu é um overlay Win32 não ativável associado à janela do jogo, não uma interface nativa da engine; seu comportamento em jogo e a criação/remoção ainda precisam de validação manual. Veja [build e diagnóstico do módulo nativo](docs/split-prototype.md).
+O modo experimental desativa geração de quadros. As duas metades usam capturas de quadros alternados e podem mostrar instantes diferentes. Veja o [funcionamento do módulo nativo e as limitações atuais](docs/split-prototype.md).
 
 ## Próximos marcos
 
-O P1 mantém a identidade usada pelo Modo História. Os próximos marcos são verificar o comportamento em jogo, alinhar as duas vistas à mesma atualização do mundo e ampliar o roteamento de controles. Veja o [mapa da integração](docs/runtime.md) para as hipóteses em investigação.
+O P1 mantém a identidade usada pelo Modo História. O próximo marco é validar os dois jogadores dentro do jogo e identificar onde a engine prepara a cena para emparelhar as duas vistas na mesma atualização do mundo. Veja o [mapa da integração](docs/runtime.md).
 
 ## Créditos
 

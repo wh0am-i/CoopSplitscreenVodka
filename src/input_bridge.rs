@@ -19,8 +19,8 @@ use windows_sys::Win32::{
 };
 
 pub const ENVIRONMENT_KEY: &str = "COOP_SPLITSCREEN_VODKA_INPUT";
-const NAME_PREFIX: &str = "Local\\CoopSplitscreenVodka.Input.v1.";
-const MAGIC: u32 = u32::from_le_bytes(*b"CSV1");
+const NAME_PREFIX: &str = "Local\\CoopSplitscreenVodka.Input.v2.";
+const MAGIC: u32 = u32::from_le_bytes(*b"CSV2");
 const STALE_AFTER_MS: u64 = 750;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -55,6 +55,8 @@ struct Page {
     focused: AtomicU32,
     heartbeat: AtomicU64,
     players: [[AtomicU32; 4]; 4],
+    result: AtomicU32,
+    route_ready: AtomicU32,
 }
 
 fn pack(input: PlayerInput) -> [u32; 4] {
@@ -141,6 +143,13 @@ impl Publisher {
 
     pub fn name(&self) -> &str { &self.name }
 
+    pub fn result(&self) -> (u16, u16) {
+        let word = self.view.page().result.load(SeqCst);
+        (word as u16, (word >> 16) as u16)
+    }
+
+    pub fn route_ready(&self) -> bool { self.view.page().route_ready.load(SeqCst) != 0 }
+
     pub fn publish(&mut self, focused: bool, players: [PlayerInput; 4]) -> InputFrame {
         let page = self.view.page();
         page.sequence.fetch_add(1, SeqCst);
@@ -165,22 +174,28 @@ impl Publisher {
 
 pub struct Reader(View);
 
-impl Reader {
-    pub fn open(name: &str) -> io::Result<Self> {
+impl View {
+    fn open(name: &str, access: u32) -> io::Result<Self> {
         let suffix = name.strip_prefix(NAME_PREFIX).unwrap_or_default();
         if suffix.is_empty() || !suffix.bytes().all(|byte| byte.is_ascii_digit() || byte == b'-') {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let wide: Vec<_> = name.encode_utf16().chain([0]).collect();
-        // SAFETY: the name is terminated and this process requests read access only.
-        let handle = unsafe { OpenFileMappingW(FILE_MAP_READ, 0, wide.as_ptr()) };
+        // SAFETY: the name is terminated and the requested access is for this mapping.
+        let handle = unsafe { OpenFileMappingW(access, 0, wide.as_ptr()) };
         if handle.is_null() { return Err(io::Error::last_os_error()); }
         // SAFETY: transfer the valid handle returned by OpenFileMappingW.
-        let view = View::map(unsafe { OwnedHandle::from_raw_handle(handle) }, FILE_MAP_READ)?;
+        let view = View::map(unsafe { OwnedHandle::from_raw_handle(handle) }, access)?;
         if view.page().magic.load(SeqCst) != MAGIC {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        Ok(Self(view))
+        Ok(view)
+    }
+}
+
+impl Reader {
+    pub fn open(name: &str) -> io::Result<Self> {
+        View::open(name, FILE_MAP_READ).map(Self)
     }
 
     pub fn read(&self) -> Option<InputFrame> {
@@ -204,6 +219,22 @@ impl Reader {
     }
 }
 
+pub struct Reply(View);
+
+impl Reply {
+    pub fn open(name: &str) -> io::Result<Self> {
+        View::open(name, FILE_MAP_READ | FILE_MAP_WRITE).map(Self)
+    }
+
+    pub fn publish(&self, token: u16, status: u16) {
+        self.0.page().result.store(u32::from(token) | (u32::from(status) << 16), SeqCst);
+    }
+
+    pub fn set_route_ready(&self, ready: bool) {
+        self.0.page().route_ready.store(u32::from(ready), SeqCst);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -212,6 +243,7 @@ mod tests {
     fn command_survives_bridge_even_when_gameplay_input_is_neutral() {
         let mut writer = Publisher::create().unwrap();
         let reader = Reader::open(writer.name()).unwrap();
+        let reply = Reply::open(writer.name()).unwrap();
         let mut players = [PlayerInput::default(); 4];
         players[1] = PlayerInput { slot: 5, reserved: 3, ..PlayerInput::default() };
         writer.publish(true, players);
@@ -220,6 +252,8 @@ mod tests {
         let frame = reader.read().unwrap();
         assert_eq!(frame.focused, 0);
         assert_eq!(frame.players[1].reserved, 3);
+        reply.publish(3, 4);
+        assert_eq!(writer.result(), (3, 4));
         assert_eq!(frame.players[1].buttons, 0);
     }
 
@@ -248,8 +282,8 @@ mod tests {
         use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
         let players = [
-            PlayerInput { slot: 3, connected: 1, left_x: 1234, ..Default::default() },
-            PlayerInput { slot: 1, connected: 1, right_trigger: 255, ..Default::default() },
+            PlayerInput { slot: 3, connected: 1, left_x: 1234, buttons: 0x1000, ..Default::default() },
+            PlayerInput { slot: 1, connected: 1, right_trigger: 255, buttons: 0x2000, ..Default::default() },
             PlayerInput::default(), PlayerInput::default(),
         ];
         if let Ok(name) = std::env::var(ENVIRONMENT_KEY) {
@@ -269,6 +303,32 @@ mod tests {
             let result = unsafe { read(&mut frame, size_of::<InputFrame>() as u32) };
             assert_eq!(result, 1);
             assert_eq!(frame.players, players);
+            let lookup = |name: &std::ffi::CStr| {
+                unsafe { GetProcAddress(module, name.as_ptr().cast()) }.expect("adapter export")
+            };
+            // SAFETY: the harness loaded this build's DLL and uses its declared signatures.
+            unsafe {
+                let init: extern "C" fn(u32) -> bool = std::mem::transmute(lookup(c"SDL_Init"));
+                let update: extern "C" fn() = std::mem::transmute(lookup(c"SDL_UpdateGamepads"));
+                let open: extern "C" fn(u32) -> *mut core::ffi::c_void =
+                    std::mem::transmute(lookup(c"SDL_OpenGamepad"));
+                let axis: extern "C" fn(*mut core::ffi::c_void, i32) -> i16 =
+                    std::mem::transmute(lookup(c"SDL_GetGamepadAxis"));
+                let button: extern "C" fn(*mut core::ffi::c_void, i32) -> bool =
+                    std::mem::transmute(lookup(c"SDL_GetGamepadButton"));
+                let report: extern "C" fn(u16, u16) =
+                    std::mem::transmute(lookup(c"coop_splitscreen_vodka_report_story_v1"));
+                assert!(init(0x2000));
+                update();
+                let pad = open(1);
+                assert!(!pad.is_null());
+                assert!(open(2).is_null());
+                assert_eq!(axis(pad, 0), 1234);
+                assert_eq!(axis(pad, 5), 0);
+                assert!(button(pad, 0));
+                assert!(!button(pad, 1));
+                report(5, 4);
+            }
             return;
         }
 
@@ -283,5 +343,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(child.wait().unwrap().success());
+        assert!(publisher.route_ready());
+        assert_eq!(publisher.result(), (5, 4));
     }
 }

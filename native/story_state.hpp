@@ -11,6 +11,7 @@ namespace coop {
 inline std::atomic<std::uint64_t> confirmed{}, captured{};
 inline std::atomic<std::uint64_t> session{};
 inline std::atomic<bool> display{};
+inline std::atomic<bool> composed{};
 inline std::atomic<std::uint64_t> heartbeat{};
 
 void Present(const shvi_present_info*, void*);

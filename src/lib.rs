@@ -4,6 +4,8 @@ use std::ffi::c_char;
 
 #[cfg(windows)]
 pub mod input_bridge;
+#[cfg(windows)]
+mod routed_pad;
 
 const BUILD_ID: &str = concat!(env!("COOP_BUILD_ID"), "\0");
 
@@ -26,19 +28,31 @@ pub unsafe extern "C" fn coop_splitscreen_vodka_read_inputs_v1(
     out: *mut input_bridge::InputFrame,
     bytes: u32,
 ) -> i32 {
-    use input_bridge::{ENVIRONMENT_KEY, InputFrame, Reader};
-    use std::sync::OnceLock;
+    use input_bridge::InputFrame;
 
     if out.is_null() || bytes != size_of::<InputFrame>() as u32 { return 0; }
-    static INPUT: OnceLock<Option<Reader>> = OnceLock::new();
-    let reader = INPUT.get_or_init(|| {
-        let name = std::env::var(ENVIRONMENT_KEY).ok()?;
-        Reader::open(&name).ok()
-    });
-    let frame = reader.as_ref().and_then(Reader::read);
+    let frame = mapped_inputs();
     // SAFETY: the caller supplies an aligned, writable buffer of the ABI size.
     unsafe { out.write(frame.unwrap_or_default()); }
     i32::from(frame.is_some())
+}
+
+#[cfg(windows)]
+fn mapped_inputs() -> Option<input_bridge::InputFrame> {
+    use input_bridge::{ENVIRONMENT_KEY, Reader};
+    static INPUT: std::sync::OnceLock<Option<Reader>> = std::sync::OnceLock::new();
+    INPUT.get_or_init(|| Reader::open(&std::env::var(ENVIRONMENT_KEY).ok()?).ok())
+        .as_ref().and_then(Reader::read)
+}
+
+#[cfg(windows)]
+#[unsafe(no_mangle)]
+pub extern "C" fn coop_splitscreen_vodka_report_story_v1(token: u16, state: u16) {
+    use input_bridge::{ENVIRONMENT_KEY, Reply};
+    static REPLY: std::sync::OnceLock<Option<Reply>> = std::sync::OnceLock::new();
+    if let Some(reply) = REPLY.get_or_init(|| Reply::open(&std::env::var(ENVIRONMENT_KEY).ok()?).ok()) {
+        reply.publish(token, state);
+    }
 }
 
 #[cfg(test)]

@@ -5,7 +5,7 @@ use serde_json::json;
 use std::{io, path::Path};
 
 const FILENAME: &str = "controllers.local.json";
-pub(crate) const DEFAULT_SLOTS: [u8; 4] = [1, KEYBOARD, 0, 0];
+pub(crate) const DEFAULT_SLOTS: [u8; 4] = [0; 4];
 pub(crate) const KEYBOARD: u8 = 5;
 
 fn available(slot: u8, selected: &[u8]) -> bool {
@@ -15,16 +15,8 @@ fn available(slot: u8, selected: &[u8]) -> bool {
 pub(crate) fn device_label(device: u8) -> String {
     match device {
         0 => "Unassigned".to_owned(),
-        KEYBOARD => "Keyboard".to_owned(),
+        KEYBOARD => "Keyboard / mouse".to_owned(),
         slot => format!("XInput {slot}"),
-    }
-}
-
-fn parse_device(text: &str) -> Option<u8> {
-    if text.eq_ignore_ascii_case("keyboard") || text.eq_ignore_ascii_case("teclado") {
-        Some(KEYBOARD)
-    } else {
-        text.parse::<u8>().ok().filter(|&slot| slot <= 4)
     }
 }
 
@@ -59,11 +51,4 @@ mod tests {
         assert!(!super::available(6, &[]));
     }
 
-    #[test]
-    fn keyboard_and_controller_choices_are_explicit() {
-        assert_eq!(super::parse_device("teclado"), Some(super::KEYBOARD));
-        assert_eq!(super::parse_device("Keyboard"), Some(super::KEYBOARD));
-        assert_eq!(super::parse_device("2"), Some(2));
-        assert_eq!(super::parse_device("5"), None);
-    }
 }

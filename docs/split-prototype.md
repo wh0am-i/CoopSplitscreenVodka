@@ -2,15 +2,23 @@
 
 O módulo `CoopSplitscreenStory.asi` usa o SDK do ScriptHook VI v0.5.0, commit `d19b57468378d7272b20da71fdc5cc53b72175fc`. O VODKA carrega o core pelo diretório de mods do launcher padrão. O core aguarda a imagem do jogo e registra o módulo de história e o callback D3D12. Nenhum arquivo do jogo ou executável do VODKA é distribuído por este projeto. [ScriptHook VI v0.5.0](https://github.com/modpapi/scripthook-vi/tree/d19b57468378d7272b20da71fdc5cc53b72175fc)
 
-No Modo História, a opção Add P2 do menu F8 envia um pedido ao módulo para criar uma entidade nova de um modelo próprio do protótipo. O controle usa a entrada do P2 e a orientação de sua câmera. O avatar adicional usa o sistema de tarefas de entidades da engine. Sua identidade, suas tarefas e sua câmera ficam no módulo. O jogador principal segue com seu papel no save nativo e na história.
+No Modo História, **Add player 2** no menu F8 solicita ao módulo uma nova entidade. O movimento usa a entrada do P2 e a orientação de sua câmera. O avatar usa as tarefas de entidades da engine. O P1 mantém a identidade do save e recebe o gamepad lógico do VODKA.
 
 ## Menu e comunicação
 
-F8 abre um overlay Win32 sobre a janela do jogo. O menu permite escolher dispositivos e solicitar adicionar/remover P2. A interface de entrada preserva o tamanho de `InputFrame` (72 bytes): o campo antes reservado de P2 carrega um token de 16 bits, com sequência não nula nos bits 1–15 e estado desejado no bit 0. O script consome cada pedido uma vez, somente com o jogo em foco. Adicionar e remover são comandos explícitos, não alternâncias. Um novo pedido pode ser enviado se a criação falhar. O menu indica pedido enviado, não confirma a existência do personagem. Navegação no menu neutraliza a entrada de P2 no bridge; não intercepta o input nativo de P1.
+O menu F8 abre sobre a janela do jogo e aceita teclado e direcional. O launcher publica as entradas e solicitações na seção compartilhada da sessão. O campo reservado de P2 carrega o token de 16 bits do pedido. O módulo de história devolve esse token junto do estado observado. A indicação de divisão ativa exige que o compositor tenha desenhado as duas vistas. O menu neutraliza a entrada dos dois personagens e espera soltar as teclas ou botões de navegação antes de devolver o controle.
+
+O backend SDL de gamepad do VODKA recebe o adaptador em `runtime/host-input/SDL3.dll` via `LARP_SDL_PATH`. Essa biblioteca implementa a interface de gamepad usada pelo VODKA 0.7.0 e fornece somente um dispositivo virtual, alimentado pelo P1. A leitura paralela de teclado e controle PlayStation pelo VODKA fica desativada durante essa sessão, e o P2 recebe suas amostras diretamente do launcher. O menu exige a confirmação de que o adaptador iniciou para permitir a criação do P2. O teclado/mouse usa o mapeamento do mod e o mouse alimenta os eixos do analógico direito. O protótipo oferece controles XInput e não encaminha vibração.
 
 ## Renderização
 
 O protótipo alterna a câmera solicitada, espera a confirmação do jogo e captura vistas em apresentações consecutivas. O compositor só desenha a divisão depois de capturar uma vista confirmada de cada câmera. A faixa superior e a inferior recebem texturas diferentes, com recorte vertical para preservar a proporção. A simulação segue o relógio normal do jogo. Cada região é atualizada em instantes distintos e o HUD nativo ainda pertence ao P1.
+
+Quando o script observa uma pausa, suspende a composição, devolve a câmera ao jogo e conserva o P2 para retomar com novas capturas. A remoção explícita ou a saída da exploração fecha a composição e libera a entidade e a câmera do P2.
+
+O callback público do ScriptHook VI recebe um back buffer já renderizado. Ele permite compor as regiões, mas não fornece uma segunda preparação de cena ou um segundo contexto de câmera no mesmo tick. O modo estéreo do LarpCity VR sintetiza uma segunda perspectiva a partir da profundidade da primeira. Duas posições independentes precisam de visibilidade própria, inclusive objetos fora do campo da câmera do P1. O passo técnico para sincronizar as perspectivas é localizar uma chamada de preparação de vista anterior ao descarte de objetos, verificar que o renderer aceita dois contextos e manter histórico temporal e alvos separados. O streaming para dois pontos e a reutilização de sombras e reflexos ainda precisam de verificação. [Callback do ScriptHook VI](https://github.com/modpapi/scripthook-vi/blob/d19b57468378d7272b20da71fdc5cc53b72175fc/sdk/include/shvi/shvi.h) [Renderização estéreo do LarpCity VR](https://github.com/BVRMods/larp-vr/blob/ff34545cb264384b3a064347eac0820cd559d490/docs/vr.md)
+
+O compositor mantém duas cópias da resolução de apresentação. Em um formato de 4 bytes por pixel, as texturas somam cerca de 16 MiB em 1080p ou 63 MiB em 4K, antes do alinhamento do driver. O tempo entre amostras, o FPS e o streaming a distância entre jogadores precisam ser medidos no jogo.
 
 ## Build
 
@@ -25,15 +33,17 @@ ctest --test-dir native-build -C Release --output-on-failure
 Prepare o diretório de mods do protótipo usado pelo launcher padrão.
 
 ```text
-runtime/split/<build>/
-  CoopSplitscreenVodka-<build>.dll
-  ScriptHookVI.dll
-  shvi/
-    crash_report.off
-    natives/1794606036.json
-    plugins/CoopSplitscreenStory.asi
+runtime/
+  host-input/SDL3.dll
+  split/<build>/
+    CoopSplitscreenVodka-<build>.dll
+    ScriptHookVI.dll
+    shvi/
+      crash_report.off
+      natives/1794606036.json
+      plugins/CoopSplitscreenStory.asi
 ```
 
-Use a tabela `nativedb/db/1794606036/native_table_full.json` do mesmo commit, com o nome acima. Consulte as licenças e atribuições fornecidas no [ScriptHook VI](https://github.com/modpapi/scripthook-vi). Antes de iniciar, `Play-CoopSplitscreenVodka.bat --check` verifica os caminhos e os módulos. Selecione os dispositivos no menu F8 após iniciar o jogo. O protótipo exige P1 XInput e P2 teclado; as outras combinações não estão implementadas no host.
+Use a tabela `nativedb/db/1794606036/native_table_full.json` do mesmo commit, com o nome acima. `SDL3.dll` é uma segunda cópia da DLL Rust desta build. A instalação do VODKA continua com seus próprios arquivos. Antes de iniciar, `Play-CoopSplitscreenVodka.bat --check` verifica os caminhos e os módulos. Consulte as licenças e atribuições do [ScriptHook VI](https://github.com/modpapi/scripthook-vi).
 
 Durante a verificação manual, procure em `runtime/split/<build>/shvi/shvi.log` os registros de criação do P2, prontidão da câmera e composição horizontal. Compare a posição dos dois personagens e mova cada câmera. O protótipo fecha a composição quando o título deixa de fornecer quadros confirmados. Testes isolados de matemática ou GPU não comprovam essa integração em jogo.

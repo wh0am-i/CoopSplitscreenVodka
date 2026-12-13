@@ -197,6 +197,7 @@ void Present(const shvi_present_info* info, void*) {
     static std::uint64_t observed_session{};
     static bool reported{}, active{};
     if (!display.load() || GetTickCount64() - heartbeat.load() > 750) {
+        composed.store(false);
         if (active) { gate.reset(); compositor.clear(); active = false; }
         return;
     }
@@ -208,6 +209,7 @@ void Present(const shvi_present_info* info, void*) {
         gate.reset();
         compositor.clear();
         reported = false;
+        composed.store(false);
     }
 
     auto* chain = static_cast<IDXGISwapChain3*>(info->swap_chain);
@@ -233,7 +235,9 @@ void Present(const shvi_present_info* info, void*) {
         gate.captured();
         captured.store(ticket);
     }
-    if (compositor.compose(list) && !reported) {
+    const bool drew = compositor.compose(list);
+    composed.store(drew);
+    if (drew && !reported) {
         diagnostic("split: horizontal output has independent P1 and P2 captures");
         reported = true;
     }

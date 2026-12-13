@@ -58,6 +58,7 @@ struct Launch {
     shaders: Option<PathBuf>,
     bindings: Option<PathBuf>,
     mods: PathBuf,
+    input: PathBuf,
     module: PathBuf,
     options: Value,
 }
@@ -69,11 +70,21 @@ impl Launch {
         let game_dir = required_path(paths, "gameDir")?;
         let game_exe = game_dir.join(setup::GAME_EXE);
         require_file(&game_exe)?;
-        let directory = |key: &str, fallback: PathBuf| {
-            configured_path(paths, key).filter(|path| path.is_absolute()).unwrap_or(fallback)
+        let install = exe.parent().expect("validated executable");
+        let directory = |key: &str, variable: &str, name: &str| {
+            let portable = install.join(name);
+            configured_path(paths, key)
+                .or_else(|| env::var_os(variable).map(PathBuf::from))
+                .filter(|path| path.is_absolute())
+                .or_else(|| portable.is_dir().then_some(portable))
+                .or_else(|| {
+                    let base = env::var_os("LOCALAPPDATA").map(PathBuf::from)?;
+                    base.is_absolute().then(|| base.join("larp").join(name))
+                })
+                .unwrap_or_else(|| runtime.join(name))
         };
-        let cache = setup::verify_directory(directory("cacheDir", runtime.join("cache")), true)?;
-        let data = setup::verify_directory(directory("dataDir", runtime.join("data")), true)?;
+        let cache = setup::verify_directory(directory("cacheDir", "LARP_CACHE_DIR", "cache"), true)?;
+        let data = setup::verify_directory(directory("dataDir", "LARP_DATA_DIR", "data"), true)?;
         let shaders = configured_path(paths, "shaderReplace")
             .filter(|path| path.is_absolute() && path.is_dir())
             .or_else(|| exe.parent().map(|parent| parent.join("shader-replace")).filter(|path| path.is_dir()));
@@ -84,15 +95,16 @@ impl Launch {
                 fallback.is_file().then_some(fallback)
             });
         let mods = runtime.join("split").join(BUILD_ID);
+        let input = runtime.join("host-input");
         let module = mods.join(format!("CoopSplitscreenVodka-{BUILD_ID}.dll"));
         for file in [
-            module.clone(), mods.join("ScriptHookVI.dll"),
+            module.clone(), input.join("SDL3.dll"), mods.join("ScriptHookVI.dll"),
             mods.join("shvi").join("plugins").join("CoopSplitscreenStory.asi"),
             mods.join("shvi").join("natives").join("1794606036.json"),
         ] { require_file(&file)?; }
         let options = config.get("launch").cloned().unwrap_or_default();
         console(&options)?;
-        Ok(Self { exe, game_exe, cache, data, shaders, bindings, mods, module, options })
+        Ok(Self { exe, game_exe, cache, data, shaders, bindings, mods, input, module, options })
     }
 
     fn command(&self) -> io::Result<Command> {
@@ -149,10 +161,14 @@ impl Launch {
         if enabled(&self.options, "skipIntro", true) {
             command.arg("-skipToIIS");
         }
-        // Keep keyboard input reserved for P2 in the current native prototype.
+        // The input adapter supplies the sole P1 device. Disable the parallel
+        // keyboard and HID readers in the host to keep P2 out of that device.
         command
             .env("COOP_SPLITSCREEN_INPUT_MODULE", &self.module)
+            .env("LARP_SDL_PATH", &self.input)
+            .env("LARP_DUALSENSE", "0")
             .env("LARP_FRAME_GENERATION", "off")
+            .env_remove("LARP_INPUT_SCRIPT")
             .env_remove("LARP_XESS_FG")
             .env("LARP_MNK", "0");
         Ok(command)
@@ -263,18 +279,19 @@ fn run() -> io::Result<ExitCode> {
     println!("CoopSplitscreenVodka {BUILD_ID}");
     println!("VODKA folder: {}", launch.exe.parent().expect("validated executable").display());
     println!("Game folder: {}", launch.game_exe.parent().expect("validated game executable").display());
-    println!("Module: {}", launch.module.display());
-    println!("ScriptHook log: {}", launch.mods.join("shvi").join("shvi.log").display());
-    println!("Cache: {}", launch.cache.display());
-    println!("Data: {}", launch.data.display());
-    if let Some(shaders) = &launch.shaders { println!("Shader replacements: {}", shaders.display()); }
-    if let Some(bindings) = &launch.bindings { println!("Bindings: {}", bindings.display()); }
-    println!("Arguments: {:?}", command.get_args().collect::<Vec<_>>());
-    println!("F8: co-op menu (windowed / borderless). F11: diagnostics.");
     if matches!(mode, Mode::Check) {
+        println!("Module: {}", launch.module.display());
+        println!("Input adapter: {}", launch.input.join("SDL3.dll").display());
+        println!("ScriptHook log: {}", launch.mods.join("shvi").join("shvi.log").display());
+        println!("Cache: {}", launch.cache.display());
+        println!("Data: {}", launch.data.display());
+        if let Some(shaders) = &launch.shaders { println!("Shader replacements: {}", shaders.display()); }
+        if let Some(bindings) = &launch.bindings { println!("Bindings: {}", bindings.display()); }
+        println!("Arguments: {:?}", command.get_args().collect::<Vec<_>>());
         println!("Launch configuration verified.");
         return Ok(ExitCode::SUCCESS);
     }
+    println!("F8: co-op menu (windowed / borderless). F11: diagnostics.");
     let logs = runtime.join("logs");
     fs::create_dir_all(&logs)?;
     let time = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|error| invalid(error.to_string()))?;

@@ -13,8 +13,7 @@ namespace {
 namespace N = shvi::nativedb;
 using N::Vec3;
 
-// The separately loaded Rust module owns the input ABI. Only the P2 record
-// is consumed here; the Story Mode player remains under the host's control.
+// The Rust module publishes input and accepts one result for each menu request.
 struct PlayerInput {
     std::uint8_t slot, connected, left_trigger, right_trigger;
     std::uint16_t buttons;
@@ -27,11 +26,18 @@ struct InputFrame {
 };
 static_assert(sizeof(InputFrame) == 72);
 using ReadInputs = int (*)(InputFrame*, std::uint32_t);
+using ReportStatus = void (*)(std::uint16_t, std::uint16_t);
+
+enum class Status : std::uint16_t {
+    Idle = 1, Adding, Preparing, Split, Removing, NeedStory,
+    DeviceLost, SpawnFailed, CameraFailed, LeftStory, Paused,
+};
 
 constexpr auto kBuild = 1794606036u;
 constexpr auto kPedModel = 0xF9B2513AFA3DB54Cull;  // cs_abel, a separate model
 constexpr auto kCameraType = 0x019286A9u;          // default_scripted_camera
 ReadInputs read_inputs{};
+ReportStatus report_status{};
 const std::uint8_t* game_image{};
 
 coop::Point point(Vec3 v) { return {v.x, v.y, v.z}; }
@@ -40,52 +46,64 @@ bool finite(coop::Point p) { return std::isfinite(p.x) && std::isfinite(p.y) && 
 bool present(shvi_entity_ref ped) { return (ped.lo || ped.hi) && N::ENTITY::DOES_ENTITY_EXIST(ped); }
 
 void log(const char* text) { shvi::api()->log(text); }
-bool gameplay() {
+enum class Scene { Gameplay, Pause, Frontend };
+
+Scene scene() {
     // Same read-only Story Mode gates as VODKA v0.7.0. The DLL is accepted
     // only for this known game image before these bytes are read.
     const auto* state = static_cast<const volatile std::uint8_t*>(game_image);
-    return state[0x09848c01] == 0 && state[0x0abbe2e0] == 0 &&
-           state[0x0abbe2e1] == 0 && state[0x07446278] == 0;
+    if (state[0x09848c01]) return Scene::Frontend;
+    if (state[0x0abbe2e0] || state[0x0abbe2e1] || state[0x07446278]) return Scene::Pause;
+    return Scene::Gameplay;
 }
 
-ReadInputs find_inputs() {
+bool find_input_module() {
     wchar_t path[32768];
     const DWORD count = GetEnvironmentVariableW(L"COOP_SPLITSCREEN_INPUT_MODULE", path, DWORD(std::size(path)));
-    if (count == 0 || count >= std::size(path)) return nullptr;
+    if (count == 0 || count >= std::size(path)) return false;
     const HMODULE module = GetModuleHandleW(path);
-    return module ? reinterpret_cast<ReadInputs>(GetProcAddress(module, "coop_splitscreen_vodka_read_inputs_v1")) : nullptr;
+    if (!module) return false;
+    read_inputs = reinterpret_cast<ReadInputs>(GetProcAddress(module, "coop_splitscreen_vodka_read_inputs_v1"));
+    report_status = reinterpret_cast<ReportStatus>(GetProcAddress(module, "coop_splitscreen_vodka_report_story_v1"));
+    return read_inputs && report_status;
 }
 
 class PlayerTwo {
 public:
     bool active() const { return camera_ > 0; }
+    Status status() const {
+        if (status_ == Status::Preparing && coop::composed.load()) return Status::Split;
+        return status_;
+    }
 
     void start() {
         const auto p1 = N::PLAYER::PLAYER_PED_ID();
-        if (!present(p1) || !gameplay() || !N::CAM::IS_GAMEPLAY_CAM_RENDERING()) {
+        if (scene() != Scene::Gameplay || !present(p1) || !N::CAM::IS_GAMEPLAY_CAM_RENDERING()) {
             log("split: enter free-roam gameplay before adding P2");
+            status_ = Status::NeedStory;
             return;
         }
         const auto position = point(N::ENTITY::GET_ENTITY_COORDS(p1, true));
         const auto forward = point(N::ENTITY::GET_ENTITY_FORWARD_VECTOR(p1));
         const auto heading = N::ENTITY::GET_ENTITY_HEADING(p1);
         const auto spawn = position + coop::Point{forward.y, -forward.x, 0} * 2.5f;
-        if (!finite(spawn) || !std::isfinite(heading)) return;
+        if (!finite(spawn) || !std::isfinite(heading)) { status_ = Status::SpawnFailed; return; }
         const int result = shvi::api()->ped_create(kPedModel, spawn.x, spawn.y, spawn.z, heading, 7000, &actor_);
         if (result != SHVI_OK || !present(actor_) || (actor_.lo == p1.lo && actor_.hi == p1.hi)) {
             actor_ = {};
             char reason[96];
             std::snprintf(reason, sizeof(reason), "split: P2 creation failed (SDK status %d)", result);
             log(reason);
+            status_ = Status::SpawnFailed;
             return;
         }
         log("split: new P2 character created");
-        if (!gameplay()) { stop(); return; }
+        if (scene() != Scene::Gameplay) { stop(Status::LeftStory); return; }
         const auto until = GetTickCount64() + 3000;
         while (shvi::api()->script_owner_tick() != SHVI_OK) {
-            if (GetTickCount64() >= until || !gameplay()) {
+            if (GetTickCount64() >= until || scene() != Scene::Gameplay) {
                 log("split: timed out waiting for a camera owner");
-                stop();
+                stop(Status::CameraFailed);
                 return;
             }
             shvi::wait(0);
@@ -93,26 +111,21 @@ public:
         camera_ = N::CAM::CREATE_CAMERA(kCameraType, false);
         if (camera_ <= 0) {
             log("split: P2 camera creation failed");
-            stop();
+            stop(Status::CameraFailed);
             return;
         }
         N::PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS(actor_, true);
         orbit_.yaw = heading;
         last_tick_ = GetTickCount64();
         last_task_ = 0;
-        requested_p2_ = false;
-        next_ticket();
-        coop::session.fetch_add(1);
-        coop::display.store(true);
+        begin_views();
         log("split: P2 orbit camera ready");
     }
 
-    void stop() {
-        coop::display.store(false);
-        coop::confirmed.store(0);
-        if (requested_p2_) N::CAM::RENDER_SCRIPT_CAMS(false, false, 0, true, false, 0);
-        requested_p2_ = false;
-        if (camera_ <= 0 && !(actor_.lo || actor_.hi)) return;
+    void stop(Status result) {
+        result_ = result;
+        restore_view();
+        if (camera_ <= 0 && !(actor_.lo || actor_.hi)) { status_ = result_; return; }
         const auto until = GetTickCount64() + 2000;
         while (shvi::api()->script_owner_tick() != SHVI_OK && GetTickCount64() < until) shvi::wait(0);
         if (shvi::api()->script_owner_tick() == SHVI_OK) {
@@ -121,25 +134,42 @@ public:
         } else {
             log("split: cleanup will be retried when the game assigns a script owner");
             cleanup_pending_ = true;
+            status_ = Status::Removing;
             return;
         }
         camera_ = 0;
         actor_ = {};
         moving_ = false;
         cleanup_pending_ = false;
+        status_ = result_;
     }
 
     void update() {
         if (cleanup_pending_) {
-            if (shvi::api()->script_owner_tick() == SHVI_OK) stop();
+            if (shvi::api()->script_owner_tick() == SHVI_OK) stop(result_);
             return;
         }
         if (!active()) return;
-        if (!gameplay() || !present(actor_) || N::PED::IS_PED_DEAD_OR_DYING(actor_, false)) {
-            stop();
+        const auto current_scene = scene();
+        if (current_scene == Scene::Pause) {
+            if (status_ != Status::Paused) {
+                restore_view();
+                if (moving_ && present(actor_)) N::TASK::TASK_STAND_STILL(actor_, 250);
+                moving_ = false;
+                status_ = Status::Paused;
+            }
+            return;
+        }
+        if (current_scene != Scene::Gameplay || !present(N::PLAYER::PLAYER_PED_ID()) ||
+            !present(actor_) || N::PED::IS_PED_DEAD_OR_DYING(actor_, false)) {
+            stop(Status::LeftStory);
             return;
         }
         const auto now = GetTickCount64();
+        if (status_ == Status::Paused) {
+            last_tick_ = now;
+            begin_views();
+        }
         coop::heartbeat.store(now);
         const auto dt = std::min(0.1f, static_cast<float>(now - last_tick_) * 0.001f);
         last_tick_ = now;
@@ -149,7 +179,7 @@ public:
         }
         const auto& input = frame.players[1];
         const auto feet = point(N::ENTITY::GET_ENTITY_COORDS(actor_, true));
-        if (!finite(feet)) { stop(); return; }
+        if (!finite(feet)) { stop(Status::CameraFailed); return; }
         orbit_.look(coop::stick(input.right_x), coop::stick(input.right_y), dt);
         walk(input, feet, now);
 
@@ -171,13 +201,33 @@ public:
         coop::confirmed.store(matched ? ticket_ : 0);
         if (now - ticket_since_ > 3500) {
             log("split: camera or presentation did not acknowledge the requested view");
-            stop();
+            stop(Status::CameraFailed);
         }
     }
 
     bool pending() const { return cleanup_pending_; }
+    void reject_device() { status_ = Status::DeviceLost; }
 
 private:
+    void restore_view() {
+        coop::display.store(false);
+        coop::composed.store(false);
+        coop::confirmed.store(0);
+        if (requested_p2_) {
+            N::CAM::SET_CAM_ACTIVE(camera_, false);
+            N::CAM::RENDER_SCRIPT_CAMS(false, false, 0, true, false, 0);
+        }
+        requested_p2_ = false;
+    }
+
+    void begin_views() {
+        next_ticket();
+        status_ = Status::Preparing;
+        coop::composed.store(false);
+        coop::session.fetch_add(1);
+        coop::display.store(true);
+    }
+
     void next_ticket() {
         coop::confirmed.store(0);
         ticket_ = (++generation_ << 1) | std::uint64_t(requested_p2_);
@@ -204,6 +254,7 @@ private:
     std::int32_t camera_{};
     std::uint64_t ticket_{}, generation_{}, ticket_since_{}, last_tick_{}, last_task_{};
     bool requested_p2_{}, moving_{}, cleanup_pending_{};
+    Status status_{Status::Idle}, result_{Status::Idle};
     coop::Orbit orbit_{};
 };
 
@@ -211,6 +262,10 @@ void script(void*) {
     PlayerTwo p2;
     std::uint16_t last_command = 0;
     log("split: use the F8 co-op menu to add or remove P2 in free roam");
+    const auto publish = [](std::uint16_t token, Status state) {
+        report_status(token, static_cast<std::uint16_t>(state));
+    };
+    publish(0, Status::Idle);
     for (;;) {
         shvi::wait(0);
         InputFrame frame{};
@@ -219,17 +274,23 @@ void script(void*) {
             if ((token >> 1) != 0 && token != last_command) {
                 last_command = token;
                 if ((token & 1) == 0) {
-                    if (p2.active() || p2.pending()) p2.stop();
-                } else if (frame.players[0].slot >= 1 && frame.players[0].slot <= 4 &&
-                           frame.players[0].connected && frame.players[1].slot == 5 &&
-                           frame.players[1].connected) {
-                    if (!p2.active() && !p2.pending()) p2.start();
-                } else {
-                    log("split: unsupported or disconnected player devices");
+                    publish(token, Status::Removing);
+                    p2.stop(Status::Idle);
+                } else if (!p2.active() && !p2.pending()) {
+                    const auto& p1 = frame.players[0];
+                    const auto& p2_input = frame.players[1];
+                    if (p1.slot && p2_input.slot && p1.slot != p2_input.slot &&
+                        p1.connected && p2_input.connected) {
+                        publish(token, Status::Adding);
+                        p2.start();
+                    } else {
+                        p2.reject_device();
+                    }
                 }
             }
         }
         p2.update();
+        publish(last_command, p2.status());
     }
 }
 }
@@ -244,8 +305,7 @@ extern "C" SHVI_PLUGIN_EXPORT int shvi_plugin_load(const shvi_api* api) {
     std::size_t image_size = 0;
     game_image = static_cast<const std::uint8_t*>(api->game_image(&image_size));
     if (!game_image || image_size != 184995840) return SHVI_E_UNSUPPORTED;
-    read_inputs = find_inputs();
-    if (!read_inputs) {
+    if (!find_input_module()) {
         log("split: input ABI export unavailable");
         return SHVI_E_NOT_READY;
     }

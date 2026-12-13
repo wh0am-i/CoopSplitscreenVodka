@@ -15,7 +15,7 @@ use std::{
     path::Path,
     process::{Command, ExitStatus, Stdio},
     ptr::{null, null_mut},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{Mutex, atomic::{AtomicBool, Ordering}},
     thread,
     time::{Duration, Instant},
 };
@@ -27,7 +27,11 @@ use windows_sys::{
         UI::{
             Input::{
                 KeyboardAndMouse::{GetAsyncKeyState, VK_F8, VK_F11, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE},
-                XboxController::{XINPUT_STATE, XInputGetState},
+                XboxController::{
+                    XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_DPAD_DOWN,
+                    XINPUT_GAMEPAD_DPAD_LEFT, XINPUT_GAMEPAD_DPAD_RIGHT, XINPUT_GAMEPAD_DPAD_UP,
+                    XINPUT_STATE, XInputGetState,
+                },
             },
             WindowsAndMessaging::*,
         },
@@ -95,13 +99,11 @@ fn host_client(process: u32) -> Option<ClientArea> {
     })
 }
 
-fn sample(slot: u8, retry: &mut Instant, now: Instant) -> PlayerInput {
+fn sample_pad(slot: u8) -> PlayerInput {
     let neutral = PlayerInput { slot, ..PlayerInput::default() };
-    if slot == 0 || now < *retry { return neutral; }
     let mut state = XINPUT_STATE::default();
     // SAFETY: assignments validate the XInput slots as 1–4; the output is writable.
     if unsafe { XInputGetState(u32::from(slot - 1), &mut state) } != 0 {
-        *retry = now + Duration::from_millis(500);
         return neutral;
     }
     let pad = state.Gamepad;
@@ -115,6 +117,14 @@ fn sample(slot: u8, retry: &mut Instant, now: Instant) -> PlayerInput {
         right_x: pad.sThumbRX,
         right_y: pad.sThumbRY,
         ..neutral
+    }
+}
+
+fn poll_pad(slot: u8, running: &AtomicBool, pads: &Mutex<[PlayerInput; 4]>) {
+    while running.load(Ordering::Relaxed) {
+        let pad = sample_pad(slot);
+        pads.lock().unwrap()[usize::from(slot - 1)] = pad;
+        thread::sleep(Duration::from_millis(if pad.connected != 0 { 8 } else { 300 }));
     }
 }
 
@@ -172,7 +182,7 @@ fn paint(hwnd: HWND) {
         let body = rgb(201, 216, 227);
         if let Some(snapshot) = SNAPSHOT.get() {
             if snapshot.menu.open {
-                label(dc, 49, "LOCAL CO-OP / HORIZONTAL", rgb(109, 219, 204));
+                label(dc, 49, "LOCAL CO-OP", rgb(109, 219, 204));
                 for (i, entry) in snapshot.menu.entries().iter().enumerate() {
                     let y = 76 + i as i32 * 28;
                     let selected = i == snapshot.menu.row;
@@ -181,9 +191,10 @@ fn paint(hwnd: HWND) {
                     }
                     label(dc, y, &format!("{} {}", if selected { ">" } else { " " }, entry), body);
                 }
-                label(dc, 196, snapshot.menu.notice.label(), rgb(109, 219, 204));
-                label(dc, 229, "Up/Down: select | Left/Right: device | Enter: apply", body);
-                label(dc, 248, "F8 / Esc: close", body);
+                label(dc, 178, snapshot.menu.label(), rgb(109, 219, 204));
+                label(dc, 200, &snapshot.menu.connected_devices(), body);
+                label(dc, 224, "Arrows / D-pad: navigate or change device", body);
+                label(dc, 245, "Enter / A: select    F8 / Esc / B: close", body);
             } else {
                 label(dc, 47, concat!("Build  ", env!("COOP_BUILD_ID")), body);
                 label(dc, 67, &format!("Window client  {} × {}", snapshot.width, snapshot.height), body);
@@ -211,6 +222,10 @@ fn paint(hwnd: HWND) {
 
 unsafe extern "system" fn panel_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match message {
+        WM_INPUT => {
+            keyboard::read_mouse(lparam as _);
+            unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+        }
         WM_ERASEBKGND => 1,
         WM_PAINT => {
             paint(hwnd);
@@ -238,12 +253,24 @@ pub(crate) fn run_game(
         .spawn()?;
     let process = child.id();
     let running = AtomicBool::new(true);
+    let pads = Mutex::new(std::array::from_fn(|i| PlayerInput {
+        slot: i as u8 + 1, ..Default::default()
+    }));
     thread::scope(|scope| {
+        // An empty XInput slot can block. Give each slot its own poller so
+        // unplugged pads never delay keyboard input or another player's pad.
+        for slot in 1..=4 {
+            let (running, pads) = (&running, &pads);
+            if let Err(error) = thread::Builder::new().name(format!("coop-pad-{slot}"))
+                .spawn_scoped(scope, move || poll_pad(slot, running, pads)) {
+                eprintln!("CoopSplitscreenVodka: XInput {slot} worker could not start: {error}");
+            }
+        }
         if let Err(error) = thread::Builder::new().name("coop-diagnostics".into()).spawn_scoped(
             scope,
             || {
                 let probe = log_reader.and_then(|file| Probe::connect(process, file));
-                run(process, &running, &mut output, slots, &mut publisher, probe, runtime);
+                run(process, &running, &mut output, slots, &mut publisher, probe, runtime, &pads);
             },
         ) {
             eprintln!("CoopSplitscreenVodka: diagnostics worker could not start: {error}");
@@ -262,6 +289,7 @@ fn run(
     publisher: &mut Publisher,
     probe: io::Result<Probe>,
     runtime: &Path,
+    pads: &Mutex<[PlayerInput; 4]>,
 ) {
     let panel = create_window();
     match &panel {
@@ -270,10 +298,11 @@ fn run(
     }
     log(output, format_args!("input bridge ready; devices {}", slots.map(device_label).join(", ")));
     let window = panel.as_ref().map_or(null_mut(), |(window, _)| *window);
+    keyboard::register_mouse(window);
     if let Err(error) = &probe {
         log(output, format_args!("could not observe story state: {error}"));
     }
-    panel_loop(window, process, running, output, slots, publisher, probe.ok(), runtime);
+    panel_loop(window, process, running, output, slots, publisher, probe.ok(), runtime, pads);
     publisher.publish(false, slots.map(|slot| PlayerInput { slot, ..Default::default() }));
     if let Ok((window, module)) = panel {
         // SAFETY: both resources belong to this thread and module.
@@ -345,13 +374,14 @@ fn panel_loop(
     publisher: &mut Publisher,
     mut probe: Option<Probe>,
     runtime: &Path,
+    pads: &Mutex<[PlayerInput; 4]>,
 ) {
     let mut hotkey = ForegroundKey::default();
     let mut menu = Menu::new(slots);
     let mut keys: [ForegroundKey; 7] = std::array::from_fn(|_| ForegroundKey::default());
+    let mut suppress_until_release = false;
     let mut enabled = false;
     let mut shown = None;
-    let mut retry = [Instant::now(); 4];
     let mut next_probe = Instant::now();
     let mut story = StoryState::Unavailable;
     let mut message = MSG::default();
@@ -375,48 +405,55 @@ fn panel_loop(
                 log(output, format_args!("story state: {}", story.label()));
             }
         }
+        let mouse = keyboard::take_mouse();
+        let pads = *pads.lock().unwrap();
+        menu.connected = pads.map(|pad| pad.connected != 0);
+        if target.is_some() { menu.assign_defaults(); }
+        menu.routed = publisher.route_ready();
+        menu.observe(publisher.result());
         let key_target = target.filter(|_| !window.is_null());
-        let pressed = [VK_F8, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE]
-            .into_iter().enumerate().map(|(i, vk)| {
-                keys[i].pressed(key_target.map(|_| unsafe { GetAsyncKeyState(i32::from(vk)) < 0 }))
-            }).collect::<Vec<_>>();
+        let pad_buttons = pads.iter().fold(0, |held, pad| held | pad.buttons);
+        let nav = [
+            (VK_F8, 0), (VK_UP, XINPUT_GAMEPAD_DPAD_UP), (VK_DOWN, XINPUT_GAMEPAD_DPAD_DOWN),
+            (VK_LEFT, XINPUT_GAMEPAD_DPAD_LEFT), (VK_RIGHT, XINPUT_GAMEPAD_DPAD_RIGHT),
+            (VK_RETURN, XINPUT_GAMEPAD_A), (VK_ESCAPE, XINPUT_GAMEPAD_B),
+        ].map(|(vk, button)| key_target.map(|_| {
+            (unsafe { GetAsyncKeyState(i32::from(vk)) < 0 }) || pad_buttons & button != 0
+        }));
+        let pressed: [bool; 7] = std::array::from_fn(|i| keys[i].pressed(nav[i]));
         let menu_was_open = menu.open;
-        if pressed[0] { menu.open = !menu.open; }
-        if menu.open {
+        if pressed[0] {
+            menu.open = !menu.open;
+        } else if menu.open {
             let previous = menu.slots;
+            let previous_command = menu.command;
             if pressed[6] { menu.open = false; }
             else {
                 if pressed[1] { menu.move_row(-1); }
                 if pressed[2] { menu.move_row(1); }
                 if pressed[3] { menu.change_device(-1); }
                 if pressed[4] { menu.change_device(1); }
-                if pressed[5] {
-                    retry = [now; 4];
-                    let connected = std::array::from_fn(|i| {
-                        let mut state = XINPUT_STATE::default();
-                        unsafe { XInputGetState(i as u32, &mut state) == 0 }
-                    });
-                    menu.activate(connected);
-                }
+                if pressed[5] { menu.activate(); }
             }
-            if previous != menu.slots {
-                retry = [now; 4];
+            if previous != menu.slots || previous_command != menu.command {
                 if let Err(error) = controllers::save(runtime, menu.slots) {
                     log(output, format_args!("could not save devices locally: {error}"));
                 }
             }
         }
-        let mut players = std::array::from_fn(|i| {
-            let slot = menu.slots[i];
-            if target.is_some() {
-                if slot == KEYBOARD { keyboard::sample() } else { sample(slot, &mut retry[i], now) }
-            } else { PlayerInput { slot, ..Default::default() } }
+        if menu_was_open && !menu.open { suppress_until_release = true; }
+        if nav.iter().all(|key| *key == Some(false)) { suppress_until_release = false; }
+        let mut players = menu.slots.map(|slot| {
+            match slot {
+                KEYBOARD if target.is_some() => keyboard::sample(mouse),
+                1..=4 if target.is_some() => pads[usize::from(slot - 1)],
+                _ => PlayerInput { slot, ..Default::default() },
+            }
         });
-        // Menu navigation must not rotate/move P2. Keep connection status
-        // and the explicit command separate from gameplay input.
-        if menu.open || menu_was_open {
-            let input = players[1];
-            players[1] = PlayerInput { slot: input.slot, connected: input.connected, ..Default::default() };
+        if menu.open || menu_was_open || suppress_until_release {
+            players = players.map(|input| PlayerInput {
+                slot: input.slot, connected: input.connected, ..Default::default()
+            });
         }
         players[1].reserved = menu.command;
         let frame = publisher.publish(target.is_some(), players);
@@ -437,11 +474,11 @@ fn panel_loop(
             let previous = SNAPSHOT.replace(Some(snapshot));
             // SAFETY: own window. Placement never activates it or captures input.
             unsafe {
-                if shown != Some(area) {
-                    let x = area.left + area.width - WIDTH - MARGIN;
+                if shown != Some((area, menu.open)) {
+                    let x = if menu.open { area.left + MARGIN } else { area.left + area.width - WIDTH - MARGIN };
                     let y = area.top + MARGIN;
                     if SetWindowPos(window, HWND_TOPMOST, x, y, WIDTH, HEIGHT, SWP_NOACTIVATE | SWP_SHOWWINDOW) != 0 {
-                        shown = Some(area);
+                        shown = Some((area, menu.open));
                     }
                 }
                 if previous != Some(snapshot) {

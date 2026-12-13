@@ -2,24 +2,47 @@
 
 use crate::controllers::{KEYBOARD, device_label};
 
-pub(crate) const ROWS: usize = 4;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Notice { Ready, AddRequested, RemoveRequested, Unsupported, ConnectP1, OtherPad, RemoveFirst }
+enum Status {
+    Waiting, Idle, Adding, Preparing, Split, Removing,
+    NeedStory, DeviceLost, SpawnFailed, CameraFailed, LeftStory, Paused,
+}
 
-impl Notice {
-    pub(crate) fn label(self) -> &'static str {
+impl Status {
+    fn from_wire(code: u16) -> Self {
+        match code {
+            1 => Self::Idle, 2 => Self::Adding, 3 => Self::Preparing,
+            4 => Self::Split, 5 => Self::Removing, 6 => Self::NeedStory,
+            7 => Self::DeviceLost, 8 => Self::SpawnFailed, 9 => Self::CameraFailed,
+            10 => Self::LeftStory, 11 => Self::Paused,
+            _ => Self::Waiting,
+        }
+    }
+
+    fn busy(self) -> bool {
+        matches!(self, Self::Adding | Self::Preparing | Self::Removing)
+    }
+
+    fn label(self) -> &'static str {
         match self {
-            Self::Ready => "Select devices and add P2 in free roam.",
-            Self::AddRequested => "Add requested; check game / ScriptHook log.",
-            Self::RemoveRequested => "Remove requested; verify P2 disappeared.",
-            Self::Unsupported => "Prototype: P1 XInput + P2 keyboard only.",
-            Self::ConnectP1 => "Connect the selected P1 controller.",
-            Self::OtherPad => "Disconnect other XInput pads for isolation.",
-            Self::RemoveFirst => "Remove P2 before changing devices.",
+            Self::Waiting => "Waiting for Story Mode integration.",
+            Self::Idle => "Single view",
+            Self::Adding => "Creating P2…",
+            Self::Preparing => "P2 created. Preparing both views…",
+            Self::Split => "P2 active · horizontal split-screen",
+            Self::Removing => "Restoring the P1 view…",
+            Self::NeedStory => "Enter free roam in Story Mode to add P2.",
+            Self::DeviceLost => "Player device disconnected or unavailable.",
+            Self::SpawnFailed => "The game could not create P2.",
+            Self::CameraFailed => "The game or renderer did not confirm the P2 view.",
+            Self::LeftStory => "P2 removed after leaving active gameplay.",
+            Self::Paused => "P2 retained · split-screen suspended during pause",
         }
     }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Notice { Route, Device, Busy }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Menu {
@@ -27,70 +50,114 @@ pub(crate) struct Menu {
     pub row: usize,
     pub slots: [u8; 4],
     pub command: u16,
-    pub notice: Notice,
-    requested_active: bool,
+    pub connected: [bool; 4],
+    pub routed: bool,
+    token: u16,
+    status: Status,
+    notice: Option<Notice>,
 }
 
 impl Menu {
     pub(crate) fn new(mut slots: [u8; 4]) -> Self {
-        // The current native story prototype implements P1/P2 only.
         slots[2..].fill(0);
-        if slots[0] == 0 { slots[0] = if slots[1] == 1 { 2 } else { 1 }; }
-        if slots[1] == 0 { slots[1] = if slots[0] == KEYBOARD { 1 } else { KEYBOARD }; }
-        Self { open: false, row: 0, slots, command: 0, notice: Notice::Ready, requested_active: false }
+        Self {
+            open: false, row: 0, slots, command: 0, connected: [false; 4], routed: false,
+            token: 0, status: Status::Waiting, notice: None,
+        }
     }
 
+    pub(crate) fn assign_defaults(&mut self) {
+        if self.slots[0] == 0 {
+            self.slots[0] = (1..=4).find(|&slot| self.is_connected(slot) && slot != self.slots[1])
+                .unwrap_or(if self.slots[1] == KEYBOARD { 1 } else { KEYBOARD });
+        }
+        if self.slots[1] == 0 {
+            self.slots[1] = if self.slots[0] == KEYBOARD { 1 } else { KEYBOARD };
+        }
+    }
+
+    pub(crate) fn observe(&mut self, (token, state): (u16, u16)) {
+        let state = Status::from_wire(state);
+        if token != self.token || state != self.status {
+            self.token = token;
+            self.status = state;
+            self.notice = None;
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self.notice {
+            Some(Notice::Route) => "The VODKA input adapter is unavailable.",
+            Some(Notice::Device) => "Connect or select a separate device for each player.",
+            Some(Notice::Busy) => "Remove P2 before reassigning devices.",
+            None if self.awaiting_reply() => "Waiting for the game to answer…",
+            None => self.status.label(),
+        }
+    }
+
+    pub(crate) fn has_p2(self) -> bool {
+        matches!(self.status, Status::Preparing | Status::Split | Status::Removing | Status::Paused)
+    }
+
+    fn awaiting_reply(self) -> bool { self.command != self.token }
+
     pub(crate) fn move_row(&mut self, delta: i32) {
-        self.row = (self.row as i32 + delta).rem_euclid(ROWS as i32) as usize;
+        self.row = (self.row as i32 + delta).rem_euclid(3) as usize;
+        self.notice = None;
     }
 
     pub(crate) fn change_device(&mut self, delta: i32) {
         if self.row > 1 { return; }
-        if self.requested_active { self.notice = Notice::RemoveFirst; return; }
+        if self.awaiting_reply() || self.status.busy() || self.has_p2() {
+            self.notice = Some(Notice::Busy);
+            return;
+        }
         let other = self.slots[1 - self.row];
         let mut candidate = self.slots[self.row];
-        for _ in 0..=KEYBOARD {
-            candidate = (i32::from(candidate) + delta).rem_euclid(i32::from(KEYBOARD) + 1) as u8;
-            if (candidate == 0 && self.row == 1) || (candidate != 0 && candidate != other) {
+        for _ in 0..KEYBOARD {
+            candidate = (i32::from(candidate) - 1 + delta).rem_euclid(i32::from(KEYBOARD)) as u8 + 1;
+            if candidate != other {
                 self.slots[self.row] = candidate;
-                self.notice = Notice::Ready;
+                self.notice = None;
                 return;
             }
         }
     }
 
-    fn request(&mut self, add: bool) {
-        // A nonzero sequence in bits 1..15, desired state in bit 0.
+    fn is_connected(self, slot: u8) -> bool {
+        slot == KEYBOARD || ((1..=4).contains(&slot) && self.connected[usize::from(slot - 1)])
+    }
+
+    pub(crate) fn activate(&mut self) {
+        if self.row < 2 { self.change_device(1); return; }
+        if self.awaiting_reply() || self.status.busy() || self.status == Status::Waiting { return; }
+        let add = !self.has_p2();
+        if add && !self.routed { self.notice = Some(Notice::Route); return; }
+        if add && !self.slots[..2].iter().all(|&slot| self.is_connected(slot)) {
+            self.notice = Some(Notice::Device);
+            return;
+        }
         let serial = (self.command >> 1) % 32767 + 1;
         self.command = (serial << 1) | u16::from(add);
-        self.requested_active = add;
-        self.notice = if add { Notice::AddRequested } else { Notice::RemoveRequested };
+        self.notice = None;
     }
 
-    pub(crate) fn activate(&mut self, connected: [bool; 4]) {
-        match self.row {
-            0 | 1 => self.change_device(1),
-            2 => {
-                if !(1..=4).contains(&self.slots[0]) || self.slots[1] != KEYBOARD {
-                    self.notice = Notice::Unsupported;
-                } else if !connected[usize::from(self.slots[0] - 1)] {
-                    self.notice = Notice::ConnectP1;
-                } else if connected.iter().filter(|&&present| present).count() != 1 {
-                    self.notice = Notice::OtherPad;
-                } else {
-                    self.request(true);
-                    self.open = false;
-                }
-            }
-            3 => { self.request(false); self.open = false; }
-            _ => {}
-        }
+    pub(crate) fn entries(self) -> [String; 3] {
+        let device = |index: usize| {
+            let slot = self.slots[index];
+            let connection = if self.is_connected(slot) { "Connected" } else { "Disconnected" };
+            format!("P{} device   ‹ {} ›   {}", index + 1, device_label(slot), connection)
+        };
+        [
+            device(0), device(1),
+            if self.has_p2() { "Remove player 2" } else { "Add player 2" }.into(),
+        ]
     }
 
-    pub(crate) fn entries(self) -> [String; ROWS] {
-        [format!("Player 1 device  < {} >", device_label(self.slots[0])),
-         format!("Player 2 device  < {} >", device_label(self.slots[1])),
-         "Add P2 / horizontal split-screen".into(), "Remove P2 / restore single view".into()]
+    pub(crate) fn connected_devices(self) -> String {
+        let pads = (1..=4).filter(|&slot| self.is_connected(slot));
+        let names: Vec<_> = pads.chain([KEYBOARD]).map(device_label).collect();
+        format!("Available: {}", names.join(" · "))
     }
 }
 
@@ -99,42 +166,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn menu_never_assigns_the_same_nonzero_device_twice() {
+    fn two_controllers_are_distinct_and_activation_waits_for_native_status() {
         let mut menu = Menu::new([1, KEYBOARD, 0, 0]);
-        for row in 0..2 {
-            menu.row = row;
-            for _ in 0..20 {
-                menu.change_device(1);
-                assert!(menu.slots[1] == 0 || menu.slots[0] != menu.slots[1]);
-                assert_ne!(menu.slots[0], 0);
-            }
-        }
-    }
-
-    #[test]
-    fn spawn_requires_isolated_supported_devices_and_retries_are_distinct() {
-        let mut menu = Menu::new([1, KEYBOARD, 0, 0]);
-        menu.row = 2;
-        menu.activate([false; 4]);
-        assert_eq!(menu.notice, Notice::ConnectP1);
-        assert_eq!(menu.command, 0);
-        menu.activate([true, true, false, false]);
-        assert_eq!(menu.notice, Notice::OtherPad);
-        menu.activate([true, false, false, false]);
-        let first = menu.command;
-        assert_eq!(first & 1, 1);
-        menu.activate([true, false, false, false]);
-        assert_ne!(menu.command, first);
-        menu.row = 0;
+        menu.observe((0, 1));
+        menu.row = 1;
         menu.change_device(1);
-        assert_eq!(menu.notice, Notice::RemoveFirst);
-        menu.row = 3;
-        menu.activate([false; 4]);
-        assert_eq!(menu.command & 1, 0);
-        assert_ne!(menu.command, 0);
-        menu.slots = [KEYBOARD, 1, 0, 0];
+        assert_eq!(menu.slots[..2], [1, 2]);
+        menu.routed = true;
         menu.row = 2;
-        menu.activate([true, false, false, false]);
-        assert_eq!(menu.notice, Notice::Unsupported);
+        menu.activate();
+        assert_eq!(menu.command, 0);
+        menu.connected = [true, true, false, false];
+        menu.activate();
+        let add = menu.command;
+        assert_eq!(add & 1, 1);
+        menu.activate();
+        assert_eq!(menu.command, add);
+        assert!(!menu.has_p2());
+        menu.observe((add, 8));
+        assert!(!menu.has_p2());
+        menu.activate();
+        menu.observe((menu.command, 4));
+        assert!(menu.has_p2());
+        menu.activate();
+        assert_eq!(menu.command & 1, 0);
+        assert!(menu.has_p2());
+        menu.observe((menu.command, 1));
+        assert!(!menu.has_p2());
     }
 }
