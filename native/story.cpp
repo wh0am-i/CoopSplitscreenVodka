@@ -31,7 +31,6 @@ using ReadInputs = int (*)(InputFrame*, std::uint32_t);
 constexpr auto kBuild = 1794606036u;
 constexpr auto kPedModel = 0xF9B2513AFA3DB54Cull;  // cs_abel, a separate model
 constexpr auto kCameraType = 0x019286A9u;          // default_scripted_camera
-std::atomic<bool> request{}, held{};
 ReadInputs read_inputs{};
 const std::uint8_t* game_image{};
 
@@ -210,19 +209,28 @@ private:
 
 void script(void*) {
     PlayerTwo p2;
-    log("split: F12 adds or removes P2 in free roam");
+    std::uint16_t last_command = 0;
+    log("split: use the F8 co-op menu to add or remove P2 in free roam");
     for (;;) {
         shvi::wait(0);
-        if (request.exchange(false)) {
-            if (p2.active() || p2.pending()) p2.stop();
-            else p2.start();
+        InputFrame frame{};
+        if (read_inputs(&frame, sizeof(frame)) != 0 && frame.focused) {
+            const auto token = frame.players[1].reserved;
+            if ((token >> 1) != 0 && token != last_command) {
+                last_command = token;
+                if ((token & 1) == 0) {
+                    if (p2.active() || p2.pending()) p2.stop();
+                } else if (frame.players[0].slot >= 1 && frame.players[0].slot <= 4 &&
+                           frame.players[0].connected && frame.players[1].slot == 5 &&
+                           frame.players[1].connected) {
+                    if (!p2.active() && !p2.pending()) p2.start();
+                } else {
+                    log("split: unsupported or disconnected player devices");
+                }
+            }
         }
         p2.update();
     }
-}
-
-void on_key(std::uint32_t vk, int down, void*) {
-    if (vk == VK_F12 && !held.exchange(down != 0) && down) request.store(true);
 }
 }
 
@@ -262,6 +270,5 @@ extern "C" SHVI_PLUGIN_EXPORT int shvi_plugin_load(const shvi_api* api) {
         api->present_unregister(coop::Present, nullptr);
         return registered;
     }
-    api->keyboard_register(on_key, nullptr);
     return SHVI_OK;
 }

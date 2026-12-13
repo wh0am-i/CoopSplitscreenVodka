@@ -2,6 +2,8 @@
 
 mod setup;
 mod controllers;
+#[cfg(any(windows, test))]
+mod menu;
 
 #[cfg(windows)]
 mod gameplay;
@@ -53,7 +55,7 @@ struct Launch {
     game_exe: PathBuf,
     cache: PathBuf,
     data: PathBuf,
-    shaders: PathBuf,
+    shaders: Option<PathBuf>,
     bindings: Option<PathBuf>,
     mods: PathBuf,
     module: PathBuf,
@@ -67,18 +69,27 @@ impl Launch {
         let game_dir = required_path(paths, "gameDir")?;
         let game_exe = game_dir.join(setup::GAME_EXE);
         require_file(&game_exe)?;
-        let cache = setup::verify_directory(required_path(paths, "cacheDir")?, true)?;
-        let data = setup::verify_directory(required_path(paths, "dataDir")?, true)?;
-        let shaders = setup::verify_directory(required_path(paths, "shaderReplace")?, false)?;
+        let directory = |key: &str, fallback: PathBuf| {
+            configured_path(paths, key).filter(|path| path.is_absolute()).unwrap_or(fallback)
+        };
+        let cache = setup::verify_directory(directory("cacheDir", runtime.join("cache")), true)?;
+        let data = setup::verify_directory(directory("dataDir", runtime.join("data")), true)?;
+        let shaders = configured_path(paths, "shaderReplace")
+            .filter(|path| path.is_absolute() && path.is_dir())
+            .or_else(|| exe.parent().map(|parent| parent.join("shader-replace")).filter(|path| path.is_dir()));
         let bindings = configured_path(paths, "bindings")
             .filter(|path| path.is_absolute() && path.is_file())
             .or_else(|| {
                 let fallback = game_dir.join("bindings.ini");
                 fallback.is_file().then_some(fallback)
             });
-        let mods = runtime.join("mods").join(BUILD_ID);
+        let mods = runtime.join("split").join(BUILD_ID);
         let module = mods.join(format!("CoopSplitscreenVodka-{BUILD_ID}.dll"));
-        require_file(&module)?;
+        for file in [
+            module.clone(), mods.join("ScriptHookVI.dll"),
+            mods.join("shvi").join("plugins").join("CoopSplitscreenStory.asi"),
+            mods.join("shvi").join("natives").join("1794606036.json"),
+        ] { require_file(&file)?; }
         let options = config.get("launch").cloned().unwrap_or_default();
         console(&options)?;
         Ok(Self { exe, game_exe, cache, data, shaders, bindings, mods, module, options })
@@ -92,11 +103,12 @@ impl Launch {
             .env("LARP_GAME_DIR", game)
             .env("LARP_CACHE_DIR", &self.cache)
             .env("LARP_DATA_DIR", &self.data)
-            .env("LARP_SHADER_REPLACE", &self.shaders)
             .env("LARP_MODS_DIR", &self.mods)
             .env_remove("LARP_NO_MODS")
             .env("LARP_LOG", "info")
             .env("NO_COLOR", "1");
+        command.env_remove("LARP_SHADER_REPLACE");
+        if let Some(shaders) = &self.shaders { command.env("LARP_SHADER_REPLACE", shaders); }
         command.env_remove("LARP_MNK_BINDINGS");
         if let Some(bindings) = &self.bindings {
             command.env("LARP_MNK_BINDINGS", bindings);
@@ -137,24 +149,7 @@ impl Launch {
         if enabled(&self.options, "skipIntro", true) {
             command.arg("-skipToIIS");
         }
-        Ok(command)
-    }
-
-    fn split_command(&mut self, runtime: &Path, slots: [u8; 4]) -> io::Result<Command> {
-        if !(1..=4).contains(&slots[0]) || slots[1] != controllers::KEYBOARD {
-            return Err(invalid("The split-screen prototype needs XInput for P1 and keyboard for P2. Set both using --controllers."));
-        }
-        self.mods = runtime.join("split").join(BUILD_ID);
-        self.module = self.mods.join(format!("CoopSplitscreenVodka-{BUILD_ID}.dll"));
-        for file in [
-            self.module.clone(),
-            self.mods.join("ScriptHookVI.dll"),
-            self.mods.join("shvi").join("plugins").join("CoopSplitscreenStory.asi"),
-            self.mods.join("shvi").join("natives").join("1794606036.json"),
-        ] {
-            require_file(&file)?;
-        }
-        let mut command = self.command()?;
+        // Keep keyboard input reserved for P2 in the current native prototype.
         command
             .env("COOP_SPLITSCREEN_INPUT_MODULE", &self.module)
             .env("LARP_FRAME_GENERATION", "off")
@@ -237,22 +232,17 @@ fn apply_options(command: &mut Command, options: &Value) {
 }
 
 fn run() -> io::Result<ExitCode> {
-    enum Mode { Play, Check, Setup, Controllers }
-    let (mode, split) = match env::args_os().skip(1).collect::<Vec<_>>().as_slice() {
-        [] => (Mode::Play, false),
-        [flag] if flag == "--split" => (Mode::Play, true),
-        [flag] if flag == "--check" => (Mode::Check, false),
-        [flag] if flag == "--setup" => (Mode::Setup, false),
-        [flag] if flag == "--controllers" => (Mode::Controllers, false),
-        [flag, check] if flag == "--split" && check == "--check" => (Mode::Check, true),
-        _ => return Err(invalid("Usage: Play-CoopSplitscreenVodka.bat [--split [--check] | --check | --setup | --controllers]")),
+    enum Mode { Play, Check, Setup }
+    let mode = match env::args_os().skip(1).collect::<Vec<_>>().as_slice() {
+        [] => Mode::Play,
+        [flag] if flag == "--split" => Mode::Play, // Legacy alias.
+        [flag] if flag == "--check" => Mode::Check,
+        [flag] if flag == "--setup" => Mode::Setup,
+        [flag, check] if flag == "--split" && check == "--check" => Mode::Check,
+        _ => return Err(invalid("Usage: Play-CoopSplitscreenVodka.bat [--check | --setup]")),
     };
     let executable = env::current_exe()?;
     let runtime = executable.parent().expect("launcher executable directory");
-    if matches!(mode, Mode::Controllers) {
-        controllers::configure(runtime)?;
-        return Ok(ExitCode::SUCCESS);
-    }
     let config = setup::load(runtime);
     if matches!(mode, Mode::Setup) {
         if let Err(error) = &config { eprintln!("Previous setup could not be read: {error}"); }
@@ -261,28 +251,26 @@ fn run() -> io::Result<ExitCode> {
     }
     let config = match config? {
         Some(config) => config,
-        None if matches!(mode, Mode::Play) => {
-            setup::configure(runtime, None)?;
-            return Ok(ExitCode::SUCCESS);
-        }
+        None if matches!(mode, Mode::Play) => setup::configure(runtime, None)?,
         None => return Err(invalid("Run Play-CoopSplitscreenVodka.bat --setup first.")),
     };
-    let mut launch = Launch::from_config(config, runtime)?;
-    let slots = controllers::load(runtime)?;
-    let command = if split { launch.split_command(runtime, slots)? } else { launch.command()? };
+    let launch = Launch::from_config(setup::resolve(config), runtime)?;
+    let slots = controllers::load(runtime).unwrap_or_else(|error| {
+        eprintln!("Ignoring invalid local controller settings: {error}");
+        controllers::DEFAULT_SLOTS
+    });
+    let command = launch.command()?;
     println!("CoopSplitscreenVodka {BUILD_ID}");
-    println!("VODKA: {}", launch.exe.display());
-    println!("Game: {}", launch.game_exe.display());
+    println!("VODKA folder: {}", launch.exe.parent().expect("validated executable").display());
+    println!("Game folder: {}", launch.game_exe.parent().expect("validated game executable").display());
     println!("Module: {}", launch.module.display());
-    if split {
-        println!("ScriptHook log: {}", launch.mods.join("shvi").join("shvi.log").display());
-    }
+    println!("ScriptHook log: {}", launch.mods.join("shvi").join("shvi.log").display());
     println!("Cache: {}", launch.cache.display());
     println!("Data: {}", launch.data.display());
-    println!("Shader replacements: {}", launch.shaders.display());
+    if let Some(shaders) = &launch.shaders { println!("Shader replacements: {}", shaders.display()); }
     if let Some(bindings) = &launch.bindings { println!("Bindings: {}", bindings.display()); }
     println!("Arguments: {:?}", command.get_args().collect::<Vec<_>>());
-    println!("Player devices: {}", slots.map(controllers::device_label).join(", "));
+    println!("F8: co-op menu (windowed / borderless). F11: diagnostics.");
     if matches!(mode, Mode::Check) {
         println!("Launch configuration verified.");
         return Ok(ExitCode::SUCCESS);
@@ -294,7 +282,7 @@ fn run() -> io::Result<ExitCode> {
     let output = File::create_new(&log)?;
     println!("Log: {}", log.display());
     #[cfg(windows)]
-    let status = panel::run_game(command, output, &log, slots)?;
+    let status = panel::run_game(command, output, &log, slots, runtime)?;
     #[cfg(not(windows))]
     let status = {
         let mut command = command;

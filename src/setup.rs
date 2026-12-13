@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use crate::{configured_path, console, invalid, require_file};
-use serde_json::{Map, Value, json};
+use crate::{configured_path, invalid, require_file};
+use serde_json::{Value, json};
 use std::{
     env,
     fs::{self, OpenOptions},
@@ -21,16 +21,55 @@ pub(crate) fn read_json(path: &Path) -> io::Result<Option<Value>> {
     serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}'))
         .map_err(|error| invalid(format!("{}: {error}", path.display())))
         .and_then(|config| {
-            if config.is_object() {
-                Ok(Some(config))
-            } else {
-                Err(invalid(format!("{} must contain a JSON object.", path.display())))
-            }
+            if config.is_object() { Ok(Some(config)) }
+            else { Err(invalid(format!("{} must contain a JSON object.", path.display()))) }
         })
 }
 
 pub(crate) fn load(runtime: &Path) -> io::Result<Option<Value>> {
     read_json(&runtime.join(FILENAME))
+}
+
+fn host_config() -> Option<Value> {
+    let appdata = PathBuf::from(env::var_os("APPDATA")?);
+    read_json(&appdata.join("app.skuza.vodka").join("launcher-config.json")).ok().flatten()
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    a == b || match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn matches_install(config: &Value, exe: &Path, game: &Path) -> bool {
+    let paths = &config["paths"];
+    let host_exe = configured_path(paths, "larpExe").and_then(|p| vodka_executable(p).ok());
+    let host_game = configured_path(paths, "gameDir");
+    host_exe.is_some_and(|p| same_path(&p, exe))
+        && host_game.is_some_and(|p| same_path(&p, game))
+}
+
+fn merge_settings(config: Value, host: Option<Value>) -> Value {
+    let paths = &config["paths"];
+    let exe = configured_path(paths, "larpExe").and_then(|p| vodka_executable(p).ok());
+    let game = configured_path(paths, "gameDir");
+    let mut resolved = match (exe, game) {
+        (Some(exe), Some(game)) => host.filter(|value| matches_install(value, &exe, &game))
+            .unwrap_or_else(|| json!({})),
+        _ => json!({}),
+    };
+    for section in ["paths", "launch"] {
+        let mut values = resolved[section].as_object().cloned().unwrap_or_default();
+        if let Some(local) = config[section].as_object() { values.extend(local.clone()); }
+        resolved[section] = Value::Object(values);
+    }
+    resolved
+}
+
+// No inherited paths are written to disk by this function.
+pub(crate) fn resolve(config: Value) -> Value {
+    merge_settings(config, host_config())
 }
 
 pub(crate) fn vodka_executable(path: PathBuf) -> io::Result<PathBuf> {
@@ -63,104 +102,100 @@ pub(crate) fn answer(input: &mut impl BufRead, output: &mut impl Write, label: &
     Ok(if line.is_empty() { hint.unwrap_or_default() } else { line }.to_owned())
 }
 
-fn prompt_path(
-    input: &mut impl BufRead,
-    output: &mut impl Write,
-    label: &str,
-    default: Option<PathBuf>,
-    optional: bool,
-    validate: impl Fn(PathBuf) -> io::Result<PathBuf>,
-) -> io::Result<Option<PathBuf>> {
+fn prompt_folder(input: &mut impl BufRead, output: &mut impl Write, label: &str,
+    default: Option<PathBuf>, validate: impl Fn(&Path) -> io::Result<()>) -> io::Result<PathBuf> {
     let hint = default.as_ref().and_then(|path| path.to_str());
     loop {
         let line = answer(input, output, label, hint)?;
-        if optional && (line.is_empty() || line == "-") { return Ok(None); }
         let path = PathBuf::from(line.strip_prefix('"').and_then(|tail| tail.strip_suffix('"')).unwrap_or(&line));
-        if !path.is_absolute() {
-            writeln!(output, "Enter an absolute path.")?;
+        if !path.is_absolute() || !path.is_dir() {
+            writeln!(output, "Enter an existing absolute folder path.")?;
             continue;
         }
-        match validate(path) {
-            Ok(path) => return Ok(Some(path)),
+        match validate(&path) {
+            Ok(()) => return Ok(path),
             Err(error) => writeln!(output, "{error}")?,
         }
     }
 }
 
-fn collect(
-    runtime: &Path,
-    base: Value,
-    input: &mut impl BufRead,
-    output: &mut impl Write,
-) -> io::Result<Value> {
-    let defaults = &base["paths"];
-    let install = prompt_path(input, output, "VODKA folder or vodka.exe", configured_path(defaults, "larpExe"), false, vodka_executable)?
-        .expect("required path");
-    let game = prompt_path(input, output, "Game folder", configured_path(defaults, "gameDir"), false, |path| {
-        require_file(&path.join(GAME_EXE))?;
-        Ok(path)
-    })?;
-    let cache = prompt_path(input, output, "Cache folder", configured_path(defaults, "cacheDir").or_else(|| Some(runtime.join("cache"))), false, |path| verify_directory(path, true))?;
-    let data = prompt_path(input, output, "Data and saves folder", configured_path(defaults, "dataDir").or_else(|| Some(runtime.join("data"))), false, |path| verify_directory(path, true))?;
-    let shaders = prompt_path(
-        input,
-        output,
-        "Shader replacements folder",
-        configured_path(defaults, "shaderReplace").or_else(|| install.parent().map(|parent| parent.join("shader-replace"))),
-        false,
-        |path| verify_directory(path, false),
-    )?;
-    let bindings = prompt_path(input, output, "Bindings file (optional, - for automatic)", configured_path(defaults, "bindings"), true, |path| {
-        require_file(&path)?;
-        Ok(path)
-    })?;
-    let mut launch = base["launch"].as_object().cloned().unwrap_or_else(Map::new);
-    let default_console = console(&base["launch"]).unwrap_or("series-s");
-    loop {
-        let value = answer(input, output, "Console preset (series-s or series-x)", Some(default_console))?;
-        if matches!(value.as_str(), "series-s" | "series-x") {
-            launch.insert("console".into(), Value::String(value));
-            break;
-        }
-        writeln!(output, "Choose series-s or series-x.")?;
-    }
-    Ok(json!({
-        "paths": { "larpExe": install, "gameDir": game, "cacheDir": cache, "dataDir": data, "shaderReplace": shaders, "bindings": bindings },
-        "launch": launch
-    }))
+fn collect(previous: Option<&Value>, defaults: &Value,
+    input: &mut impl BufRead, output: &mut impl Write) -> io::Result<Value> {
+    let paths = &defaults["paths"];
+    let vodka_default = configured_path(paths, "larpExe").map(|path| {
+        if path.file_name().is_some_and(|name| name.eq_ignore_ascii_case("vodka.exe")) {
+            path.parent().map(Path::to_path_buf).unwrap_or(path)
+        } else { path }
+    });
+    let vodka = prompt_folder(input, output, "VODKA folder", vodka_default,
+        |path| require_file(&path.join("vodka.exe")))?;
+    let game = prompt_folder(input, output, "Game folder", configured_path(paths, "gameDir"),
+        |path| require_file(&path.join(GAME_EXE)))?;
+    let exe = vodka.join("vodka.exe");
+    // Preserve legacy overrides only if the installation did not change.
+    let mut config = previous.filter(|old| matches_install(old, &exe, &game))
+        .cloned().unwrap_or_else(|| json!({"paths": {}}));
+    config["paths"]["larpExe"] = json!(exe);
+    config["paths"]["gameDir"] = json!(game);
+    Ok(config)
 }
 
 pub(crate) fn save(destination: &Path, config: &Value) -> io::Result<()> {
     let temp = destination.with_extension(format!("json.{}.tmp", std::process::id()));
     let mut file = OpenOptions::new().write(true).create_new(true).open(&temp)?;
     let result = serde_json::to_writer_pretty(&mut file, config)
-        .map_err(io::Error::from)
-        .and_then(|()| file.sync_all());
+        .map_err(io::Error::from).and_then(|()| file.sync_all());
     drop(file);
     let result = result.and_then(|()| fs::rename(&temp, destination));
     if result.is_err() { let _ = fs::remove_file(&temp); }
     result
 }
 
-pub(crate) fn configure(runtime: &Path, previous: Option<Value>) -> io::Result<()> {
-    let base = previous.or_else(|| {
-        let appdata = PathBuf::from(env::var_os("APPDATA")?);
-        read_json(&appdata.join("app.skuza.vodka").join("launcher-config.json")).ok().flatten()
-    });
-    println!("CoopSplitscreenVodka setup. Press Enter to accept a suggested path.");
-    let config = collect(runtime, base.unwrap_or_default(), &mut io::stdin().lock(), &mut io::stdout().lock())?;
+pub(crate) fn configure(runtime: &Path, previous: Option<Value>) -> io::Result<Value> {
+    let defaults = previous.clone().or_else(host_config).unwrap_or_default();
+    println!("CoopSplitscreenVodka setup. Press Enter to accept a suggested folder.");
+    let config = collect(previous.as_ref(), &defaults, &mut io::stdin().lock(), &mut io::stdout().lock())?;
     save(&runtime.join(FILENAME), &config)?;
-    println!("Setup saved. Run Play-CoopSplitscreenVodka.bat again to play.");
-    Ok(())
+    println!("Setup saved.");
+    Ok(config)
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn a_prompt_only_accepts_defaults_after_a_line_is_read() {
         let mut output = Vec::new();
-        assert_eq!(super::answer(&mut &b"\r\n"[..], &mut output, "Label", Some("default")).unwrap(), "default");
-        let error = super::answer(&mut &b""[..], &mut output, "Label", Some("default")).unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+        assert_eq!(answer(&mut &b"\r\n"[..], &mut output, "Label", Some("default")).unwrap(), "default");
+        assert_eq!(answer(&mut &b""[..], &mut output, "Label", Some("default")).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn two_folders_only_and_matching_host_cache_is_inherited() {
+        let root = env::temp_dir().join(format!("coop-setup-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let vodka = root.join("vodka");
+        let game = root.join("game");
+        fs::create_dir_all(&vodka).unwrap();
+        fs::create_dir_all(&game).unwrap();
+        fs::write(vodka.join("vodka.exe"), b"").unwrap();
+        fs::write(game.join(GAME_EXE), b"").unwrap();
+        let input = format!("{}\n{}\n", vodka.display(), game.display());
+        let mut output = Vec::new();
+        let config = collect(None, &Value::Null, &mut input.as_bytes(), &mut output).unwrap();
+        assert_eq!(config["paths"].as_object().unwrap().len(), 2);
+        assert_eq!(String::from_utf8(output).unwrap(), "VODKA folder: Game folder: ");
+        let mut host = config.clone();
+        host["paths"]["cacheDir"] = json!(root.join("cache"));
+        assert_eq!(merge_settings(config.clone(), Some(host.clone()))["paths"]["cacheDir"], host["paths"]["cacheDir"]);
+        let mut unrelated = host.clone();
+        unrelated["paths"]["gameDir"] = json!(root.join("other"));
+        assert!(merge_settings(config.clone(), Some(unrelated))["paths"]["cacheDir"].is_null());
+        let result = collect(Some(&host), &host, &mut &b"\n\n"[..], &mut Vec::new()).unwrap();
+        assert_eq!(result, host);
+        save(&root.join(FILENAME), &config).unwrap();
+        assert_eq!(load(&root).unwrap(), Some(config));
+        fs::remove_dir_all(root).unwrap();
     }
 }

@@ -61,7 +61,7 @@ fn pack(input: PlayerInput) -> [u32; 4] {
     let axes = |x: i16, y: i16| u32::from(x as u16) | (u32::from(y as u16) << 16);
     [
         u32::from_le_bytes([input.slot, input.connected, input.left_trigger, input.right_trigger]),
-        u32::from(input.buttons),
+        u32::from(input.buttons) | (u32::from(input.reserved) << 16),
         axes(input.left_x, input.left_y),
         axes(input.right_x, input.right_y),
     ]
@@ -72,7 +72,7 @@ fn unpack([flags, buttons, left, right]: [u32; 4]) -> PlayerInput {
     PlayerInput {
         slot, connected, left_trigger, right_trigger, buttons: buttons as u16,
         left_x: left as i16, left_y: (left >> 16) as i16,
-        right_x: right as i16, right_y: (right >> 16) as i16, reserved: 0,
+        right_x: right as i16, right_y: (right >> 16) as i16, reserved: (buttons >> 16) as u16,
     }
 }
 
@@ -149,7 +149,7 @@ impl Publisher {
             if focused && player.connected != 0 {
                 player
             } else {
-                PlayerInput { slot: player.slot, ..PlayerInput::default() }
+                PlayerInput { slot: player.slot, reserved: player.reserved, ..PlayerInput::default() }
             }
         });
         for (shared, player) in page.players.iter().zip(players) {
@@ -207,6 +207,21 @@ impl Reader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_survives_bridge_even_when_gameplay_input_is_neutral() {
+        let mut writer = Publisher::create().unwrap();
+        let reader = Reader::open(writer.name()).unwrap();
+        let mut players = [PlayerInput::default(); 4];
+        players[1] = PlayerInput { slot: 5, reserved: 3, ..PlayerInput::default() };
+        writer.publish(true, players);
+        assert_eq!(reader.read().unwrap().players[1].reserved, 3);
+        writer.publish(false, players);
+        let frame = reader.read().unwrap();
+        assert_eq!(frame.focused, 0);
+        assert_eq!(frame.players[1].reserved, 3);
+        assert_eq!(frame.players[1].buttons, 0);
+    }
 
     #[test]
     fn mapping_keeps_players_separate_and_neutralizes_on_focus_loss() {

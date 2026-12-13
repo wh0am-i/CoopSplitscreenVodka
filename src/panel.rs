@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use crate::{
-    controllers::{KEYBOARD, device_label},
+    controllers::{self, KEYBOARD, device_label},
     gameplay::{Probe, StoryState},
     hotkey::ForegroundKey,
     keyboard,
+    menu::Menu,
 };
 use coop_splitscreen_vodka::input_bridge::{ENVIRONMENT_KEY, PlayerInput, Publisher};
 use std::{
@@ -25,7 +26,7 @@ use windows_sys::{
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             Input::{
-                KeyboardAndMouse::{GetAsyncKeyState, VK_F11},
+                KeyboardAndMouse::{GetAsyncKeyState, VK_F8, VK_F11, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE},
                 XboxController::{XINPUT_STATE, XInputGetState},
             },
             WindowsAndMessaging::*,
@@ -34,8 +35,8 @@ use windows_sys::{
     w,
 };
 
-const WIDTH: i32 = 408;
-const HEIGHT: i32 = 244;
+const WIDTH: i32 = 490;
+const HEIGHT: i32 = 270;
 const MARGIN: i32 = 18;
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -52,6 +53,7 @@ struct Snapshot {
     height: i32,
     players: [PlayerInput; 4],
     story: StoryState,
+    menu: Menu,
 }
 
 thread_local! {
@@ -168,23 +170,38 @@ fn paint(hwnd: HWND) {
             DeleteObject(title_font);
         }
         let body = rgb(201, 216, 227);
-        label(dc, 47, concat!("Build  ", env!("COOP_BUILD_ID")), body);
         if let Some(snapshot) = SNAPSHOT.get() {
-            label(dc, 67, &format!("Window client  {} × {}", snapshot.width, snapshot.height), body);
-            label(dc, 87, &format!("Story state  {}", snapshot.story.label()), body);
-            for (i, player) in snapshot.players.iter().enumerate() {
-                let entry = match (player.slot, player.connected) {
-                    (0, _) => device_label(0),
-                    (slot, 0) => format!("{}   Disconnected", device_label(slot)),
-                    (slot, _) => format!(
-                        "{}   Move {:+6}, {:+6}   Buttons {:04X}",
-                        device_label(slot), player.left_x, player.left_y, player.buttons,
-                    ),
-                };
-                label(dc, 113 + i as i32 * 22, &format!("P{}   {entry}", i + 1), body);
+            if snapshot.menu.open {
+                label(dc, 49, "LOCAL CO-OP / HORIZONTAL", rgb(109, 219, 204));
+                for (i, entry) in snapshot.menu.entries().iter().enumerate() {
+                    let y = 76 + i as i32 * 28;
+                    let selected = i == snapshot.menu.row;
+                    if selected {
+                        fill(dc, RECT { left: 12, top: y - 3, right: WIDTH - 12, bottom: y + 23 }, rgb(43, 65, 78));
+                    }
+                    label(dc, y, &format!("{} {}", if selected { ">" } else { " " }, entry), body);
+                }
+                label(dc, 196, snapshot.menu.notice.label(), rgb(109, 219, 204));
+                label(dc, 229, "Up/Down: select | Left/Right: device | Enter: apply", body);
+                label(dc, 248, "F8 / Esc: close", body);
+            } else {
+                label(dc, 47, concat!("Build  ", env!("COOP_BUILD_ID")), body);
+                label(dc, 67, &format!("Window client  {} × {}", snapshot.width, snapshot.height), body);
+                label(dc, 87, &format!("Story state  {}", snapshot.story.label()), body);
+                for (i, player) in snapshot.players.iter().enumerate() {
+                    let entry = match (player.slot, player.connected) {
+                        (0, _) => device_label(0),
+                        (slot, 0) => format!("{}   Disconnected", device_label(slot)),
+                        (slot, _) => format!(
+                            "{}   Move {:+6}, {:+6}   Buttons {:04X}",
+                            device_label(slot), player.left_x, player.left_y, player.buttons,
+                        ),
+                    };
+                    label(dc, 113 + i as i32 * 22, &format!("P{}   {entry}", i + 1), body);
+                }
+                label(dc, 214, "F11  Close diagnostics | F8  Co-op menu", rgb(109, 219, 204));
             }
         }
-        label(dc, 214, "F11  Close diagnostics", rgb(109, 219, 204));
         if !original.is_null() {
             SelectObject(dc, original);
         }
@@ -209,6 +226,7 @@ pub(crate) fn run_game(
     mut output: File,
     log_path: &Path,
     slots: [u8; 4],
+    runtime: &Path,
 ) -> io::Result<ExitStatus> {
     let log_reader = File::open(log_path);
     let mut publisher = Publisher::create()?;
@@ -225,7 +243,7 @@ pub(crate) fn run_game(
             scope,
             || {
                 let probe = log_reader.and_then(|file| Probe::connect(process, file));
-                run(process, &running, &mut output, slots, &mut publisher, probe);
+                run(process, &running, &mut output, slots, &mut publisher, probe, runtime);
             },
         ) {
             eprintln!("CoopSplitscreenVodka: diagnostics worker could not start: {error}");
@@ -243,10 +261,11 @@ fn run(
     slots: [u8; 4],
     publisher: &mut Publisher,
     probe: io::Result<Probe>,
+    runtime: &Path,
 ) {
     let panel = create_window();
     match &panel {
-        Ok(_) => log(output, format_args!("diagnostics ready (F11), build {}", env!("COOP_BUILD_ID"))),
+        Ok(_) => log(output, format_args!("co-op menu ready (F8), diagnostics (F11), build {}", env!("COOP_BUILD_ID"))),
         Err(error) => log(output, format_args!("diagnostics window could not start: {error}")),
     }
     log(output, format_args!("input bridge ready; devices {}", slots.map(device_label).join(", ")));
@@ -254,7 +273,7 @@ fn run(
     if let Err(error) = &probe {
         log(output, format_args!("could not observe story state: {error}"));
     }
-    panel_loop(window, process, running, output, slots, publisher, probe.ok());
+    panel_loop(window, process, running, output, slots, publisher, probe.ok(), runtime);
     publisher.publish(false, slots.map(|slot| PlayerInput { slot, ..Default::default() }));
     if let Ok((window, module)) = panel {
         // SAFETY: both resources belong to this thread and module.
@@ -325,8 +344,11 @@ fn panel_loop(
     slots: [u8; 4],
     publisher: &mut Publisher,
     mut probe: Option<Probe>,
+    runtime: &Path,
 ) {
     let mut hotkey = ForegroundKey::default();
+    let mut menu = Menu::new(slots);
+    let mut keys: [ForegroundKey; 7] = std::array::from_fn(|_| ForegroundKey::default());
     let mut enabled = false;
     let mut shown = None;
     let mut retry = [Instant::now(); 4];
@@ -353,13 +375,50 @@ fn panel_loop(
                 log(output, format_args!("story state: {}", story.label()));
             }
         }
-        let players = std::array::from_fn(|i| {
-            if target.is_some() {
-                if slots[i] == KEYBOARD { keyboard::sample() } else { sample(slots[i], &mut retry[i], now) }
-            } else {
-                PlayerInput { slot: slots[i], ..Default::default() }
+        let key_target = target.filter(|_| !window.is_null());
+        let pressed = [VK_F8, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE]
+            .into_iter().enumerate().map(|(i, vk)| {
+                keys[i].pressed(key_target.map(|_| unsafe { GetAsyncKeyState(i32::from(vk)) < 0 }))
+            }).collect::<Vec<_>>();
+        let menu_was_open = menu.open;
+        if pressed[0] { menu.open = !menu.open; }
+        if menu.open {
+            let previous = menu.slots;
+            if pressed[6] { menu.open = false; }
+            else {
+                if pressed[1] { menu.move_row(-1); }
+                if pressed[2] { menu.move_row(1); }
+                if pressed[3] { menu.change_device(-1); }
+                if pressed[4] { menu.change_device(1); }
+                if pressed[5] {
+                    retry = [now; 4];
+                    let connected = std::array::from_fn(|i| {
+                        let mut state = XINPUT_STATE::default();
+                        unsafe { XInputGetState(i as u32, &mut state) == 0 }
+                    });
+                    menu.activate(connected);
+                }
             }
+            if previous != menu.slots {
+                retry = [now; 4];
+                if let Err(error) = controllers::save(runtime, menu.slots) {
+                    log(output, format_args!("could not save devices locally: {error}"));
+                }
+            }
+        }
+        let mut players = std::array::from_fn(|i| {
+            let slot = menu.slots[i];
+            if target.is_some() {
+                if slot == KEYBOARD { keyboard::sample() } else { sample(slot, &mut retry[i], now) }
+            } else { PlayerInput { slot, ..Default::default() } }
         });
+        // Menu navigation must not rotate/move P2. Keep connection status
+        // and the explicit command separate from gameplay input.
+        if menu.open || menu_was_open {
+            let input = players[1];
+            players[1] = PlayerInput { slot: input.slot, connected: input.connected, ..Default::default() };
+        }
+        players[1].reserved = menu.command;
         let frame = publisher.publish(target.is_some(), players);
         // SAFETY: F11 is queried only while the VODKA child owns the foreground.
         let key = target.filter(|_| !window.is_null()).map(|_| unsafe { GetAsyncKeyState(i32::from(VK_F11)) < 0 });
@@ -367,12 +426,13 @@ fn panel_loop(
             enabled = !enabled;
             log(output, format_args!("diagnostics {}", if enabled { "opened" } else { "closed" }));
         }
-        if let Some(area) = target.filter(|area| enabled && area.width >= WIDTH + 2 * MARGIN && area.height >= HEIGHT + 2 * MARGIN) {
+        if let Some(area) = target.filter(|area| (enabled || menu.open) && area.width >= WIDTH + 2 * MARGIN && area.height >= HEIGHT + 2 * MARGIN) {
             let snapshot = Snapshot {
                 width: area.width,
                 height: area.height,
                 players: frame.players,
                 story,
+                menu,
             };
             let previous = SNAPSHOT.replace(Some(snapshot));
             // SAFETY: own window. Placement never activates it or captures input.

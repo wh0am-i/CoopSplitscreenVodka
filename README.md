@@ -4,15 +4,15 @@ Projeto independente de multiplayer local em tela dividida para GTA VI no VODKA.
 
 ## Launcher
 
-Na primeira execução, `Play-CoopSplitscreenVodka.bat` abre o setup. Informe ou confirme a pasta do VODKA ou seu `vodka.exe`, a pasta do jogo, as pastas de cache, dados e substituições de shader, o preset do console e, se quiser, um arquivo de controles. O setup usa a configuração do VODKA para sugerir valores quando ela estiver disponível. Confirme o cache já utilizado para reaproveitar os pipelines compilados.
+Na primeira execução, `Play-CoopSplitscreenVodka.bat` pede apenas a pasta do VODKA e a pasta do jogo. Depois de salvar, continua a mesma execução. Nas próximas, usa e exibe os caminhos salvos sem perguntar novamente. Para alterar as duas pastas explicitamente, execute `Play-CoopSplitscreenVodka.bat --setup`.
 
-O setup salva as escolhas em `runtime/paths.local.json`, ignorado pelo Git. Para refazê-lo, execute `Play-CoopSplitscreenVodka.bat --setup`. Ao terminar, abra o BAT novamente para jogar. Nesse momento, o launcher usa os caminhos salvos, procura os runtimes gráficos opcionais nas instalações selecionadas e carrega a DLL do projeto via `LARP_MODS_DIR`. Cada execução escreve um log próprio em `runtime/logs`.
+As escolhas ficam em `runtime/paths.local.json`, ignorado pelo Git. O launcher resolve cache, dados, shaders e opções a partir da configuração local do VODKA quando ela corresponde à mesma instalação. Configurações locais antigas são preservadas para a mesma instalação. Se não houver cache ou dados configurados, usa `runtime/cache` e `runtime/data`. Shaders e bindings são opcionais. Cada execução escreve um log em `runtime/logs`. Nenhum caminho particular, log, save ou arquivo de configuração local deve ser versionado.
 
-Use `Play-CoopSplitscreenVodka.bat --check` para conferir executável, argumentos, cache e DLL da build sem abrir o jogo. No teste manual, execute o BAT sem argumentos. O log deve indicar `Mod CoopSplitscreenVodka-<build> loaded` e o caminho da DLL. Esse registro comprova que o VODKA carregou a DLL específica da build. A DLL desta fase exporta um identificador para verificação isolada.
+Use `Play-CoopSplitscreenVodka.bat --check` para conferir executável, argumentos, cache, DLL e ScriptHook sem abrir o jogo. O BAT sem argumentos carrega o protótipo horizontal, mas inicia sem P2. O log deve indicar `Mod CoopSplitscreenVodka-<build> loaded`.
 
-Durante o jogo em janela ou sem bordas, pressione **F11** para abrir ou fechar o painel de diagnóstico. Ele mostra a build, o estado observado do jogador principal e a leitura independente de movimento e botões por jogador. Por padrão, P1 usa o slot XInput 1 e P2 usa o 2. Para alterar as atribuições, execute `Play-CoopSplitscreenVodka.bat --controllers`. Escolha um slot XInput de 1 a 4, digite `teclado` ou use `0` para deixar um jogador sem dispositivo. Cada dispositivo pode ser atribuído uma vez. As escolhas ficam em `runtime/controllers.local.json`, ignorado pelo Git.
+No jogo em janela ou sem bordas, pressione **F8** para abrir o menu do cooperativo. Use as setas para navegar e escolher os dispositivos e Enter para confirmar uma ação. As atribuições de dispositivos ficam em `runtime/controllers.local.json`, ignorado pelo Git. F11 mantém o painel de diagnóstico separado.
 
-Para teclado, WASD alimenta o movimento e as setas alimentam os eixos de câmera. Espaço, C, R, E, Shift, Ctrl e os botões esquerdo e direito do mouse alimentam ações. Controles que o VODKA lê exclusivamente por HID ou SDL podem aparecer desconectados no painel. A DLL já pode consultar as amostras separadas. O VODKA continua usando seu caminho normal de input para movimentar o personagem do jogo.
+O menu oferece XInput 1–4 e teclado para seleção, sem duplicar um dispositivo. A ativação de P2 ainda exige P1 em um único controle XInput conectado e P2 no teclado. O host continua combinando gamepads físicos e o teclado/mouse nativo permanece desativado neste protótipo; os outros arranjos são bloqueados no momento de adicionar P2, até implementar isolamento no host. Não confunda seleção de dispositivo com roteamento nativo concluído.
 
 ## Compilação
 
@@ -30,18 +30,21 @@ Monte os arquivos ao lado do BAT como segue.
 Play-CoopSplitscreenVodka.bat
 runtime/
   coop-splitscreen-vodka-launcher.exe
-  mods/<build>/CoopSplitscreenVodka-<build>.dll
+  split/<build>/CoopSplitscreenVodka-<build>.dll
+  split/<build>/ScriptHookVI.dll
+  split/<build>/shvi/ (veja docs/split-prototype.md)
 ```
 
 O Cargo gera o executável e `coop_splitscreen_vodka.dll` em `target/release`. Use o nome indicado acima ao preparar a DLL. Cada build tem seu próprio diretório de mods para o launcher selecionar só a versão correspondente.
 
 ## Protótipo horizontal
 
-1. Em `Play-CoopSplitscreenVodka.bat --controllers`, atribua um controle XInput ao P1 e `teclado` ao P2. O protótipo desativa o teclado/mouse nativo do VODKA para reservar o teclado ao P2. Use o controle do P1 para entrar no Modo História.
-2. Execute `Play-CoopSplitscreenVodka.bat --split` e vá a uma área aberta em exploração livre. Use F12 para inserir ou remover o P2.
-3. A metade de cima usa a câmera do P1. A de baixo segue um personagem recém-criado, controlado com WASD e as setas para girar a câmera. O primeiro protótipo alterna as renderizações e mantém a última imagem de cada câmera. Em movimento, as metades podem representar instantes diferentes.
+1. Execute o BAT normalmente, entre no Modo História com o controle do P1 e vá a uma área aberta de exploração livre.
+2. Abra F8. Selecione um controle XInput para P1 e teclado para P2; desconecte outros controles. Escolha **Add P2 / horizontal split-screen** e pressione Enter. O menu envia um pedido explícito; a confirmação da criação vem do jogo e do log do ScriptHook.
+3. A metade superior usa a câmera do P1 e a inferior segue o personagem recém-criado. Controle P2 com WASD e gire sua câmera com as setas. O protótipo alterna renderizações e mantém a última imagem de cada câmera; as metades podem mostrar instantes diferentes.
+4. Para remover P2, abra F8 e escolha **Remove P2 / restore single view**. Confirme o retorno à visão única antes de mudar dispositivos. Não é necessário F12 nem argumentos de lançamento adicionais.
 
-O modo experimental usa um diretório separado e desativa geração de quadros para compor apenas imagens renderizadas pelo jogo. Veja [build e diagnóstico do módulo nativo](docs/split-prototype.md).
+O modo experimental desativa geração de quadros. O menu é um overlay Win32 não ativável associado à janela do jogo, não uma interface nativa da engine; seu comportamento em jogo e a criação/remoção ainda precisam de validação manual. Veja [build e diagnóstico do módulo nativo](docs/split-prototype.md).
 
 ## Próximos marcos
 
