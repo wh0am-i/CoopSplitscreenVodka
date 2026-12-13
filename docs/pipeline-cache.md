@@ -1,10 +1,17 @@
 # Cache de pipelines no VODKA 0.7.0
 
-O VODKA 0.7.0 grava em `warm-manifest-v1.bin` o mapeamento entre as chaves dos pipelines do jogo e os binários D3D12. O arquivo aceita uma única identidade. Alternar o launcher ou uma opção incluída na identidade descarta o mapa da sessão anterior. O VODKA então volta a descrever os pipelines para localizar os binários existentes. [Implementação na versão 0.7.0](https://github.com/skuza-oss/vodka/blob/ad61e45734ef790fe2de3f16e425eb566e48fc2d/crates/larp-gpu/src/pipeline/manifest.rs)
+O VODKA 0.7.0 grava em `warm-manifest-v1.bin` o mapeamento entre as chaves dos pipelines do jogo e os binários D3D12. O arquivo aceita uma única identidade. Quando dois launchers criam identidades diferentes no mesmo cache, a gravação de um substitui o mapa do outro. O VODKA então volta a descrever os pipelines para localizar os binários existentes. [Implementação na versão 0.7.0](https://github.com/skuza-oss/vodka/blob/ad61e45734ef790fe2de3f16e425eb566e48fc2d/crates/larp-gpu/src/pipeline/manifest.rs)
 
 O patch grava um manifesto por identidade e deixa o arquivo anterior disponível para a versão original. Os caminhos de descoberta de mods e as opções de entrada podem variar dentro da mesma identidade. A gravação periódica também passa a salvar mapeamentos recuperados de binários existentes, mesmo quando a sessão não gera binários novos.
 
 O cache DXIL de shaders e os binários D3D12 continuam sob `LARP_CACHE_DIR`. O nome de cada binário D3D12 deriva da assinatura raiz, do DXIL e do estado do pipeline. Uma nova build pode precisar reconstruir o mapa e reprocessar traduções. Os binários compatíveis continuam disponíveis pelo nome existente. O VODKA valida o conteúdo do binário ao carregar e aciona a criação sem binário quando o D3D12 rejeita a versão armazenada. [Cache D3D12 da versão 0.7.0](https://github.com/skuza-oss/vodka/blob/ad61e45734ef790fe2de3f16e425eb566e48fc2d/crates/larp-gpu/src/pipeline/blobs.rs)
+
+| Variável | Comportamento na versão 0.7.0 |
+| --- | --- |
+| `LARP_CACHE_DIR` | Raiz do cache. Na ausência de configuração, usa a pasta portátil existente ou cai em `%LOCALAPPDATA%\larp\cache`. |
+| `LARP_WARM_MANIFEST` | Ligado por padrão. `0` desliga o manifesto. `verify` recalcula o nome dos binários para conferir os mapeamentos. |
+| `LARP_PIPELINE_CACHE_DIR` | Sem implementação nesta versão. O host deriva a pasta de pipelines de `LARP_CACHE_DIR`. |
+| `LARP_LAZY_PIPELINES` | Com `1`, reduz a fila inicial aos grupos priorizados pelo VODKA. Use `0` para medir o reaproveitamento com a preparação completa. |
 
 ## Compilar e verificar
 
@@ -17,10 +24,12 @@ Set-Location vodka
 git apply --check $patch
 git apply $patch
 cargo +1.98.1 test --locked -p larp-gpu --lib pipeline::manifest::tests
-cargo +1.98.1 build --release --locked -p larp --bin vodka
+$env:RUSTFLAGS = '-C target-cpu=x86-64-v3'
+$env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '1'
+cargo +1.98.1 build --release --locked -p larp --bin vodka --target x86_64-pc-windows-msvc
 ```
 
-Use `target/release/vodka.exe` com os componentes da instalação 0.7.0. Aponte o launcher para essa instalação e mantenha o caminho absoluto do cache existente. O primeiro início com o executável recompilado pode aquecer os índices novamente.
+Use `target/x86_64-pc-windows-msvc/release/vodka.exe` com os componentes da instalação 0.7.0. Aponte o launcher para essa instalação e mantenha o caminho absoluto do cache existente. O primeiro início com o executável recompilado pode aquecer os índices novamente.
 
 ## Conferir três inicializações
 
