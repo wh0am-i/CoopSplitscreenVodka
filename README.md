@@ -10,7 +10,9 @@ O setup salva as escolhas em `runtime/paths.local.json`, ignorado pelo Git. Para
 
 Use `Play-CoopSplitscreenVodka.bat --check` para conferir executável, argumentos, cache e DLL da build sem abrir o jogo. No teste manual, execute o BAT sem argumentos. O log deve indicar `Mod CoopSplitscreenVodka-<build> loaded` e o caminho da DLL. Esse registro comprova que o VODKA carregou a DLL específica da build. A DLL desta fase exporta um identificador para verificação isolada.
 
-Durante o jogo em janela ou sem bordas, pressione **F11** para abrir ou fechar o painel de diagnóstico. O painel mostra o identificador da build, o tamanho da área da janela e os slots XInput conectados. Controles que o VODKA lê por HID ou SDL podem aparecer só no VODKA. O painel acompanha a janela do jogo e some quando outro aplicativo recebe o foco.
+Durante o jogo em janela ou sem bordas, pressione **F11** para abrir ou fechar o painel de diagnóstico. Ele mostra a build, o tamanho da janela e a leitura independente do analógico esquerdo e dos botões de cada jogador. Por padrão, P1 usa o slot XInput 1 e P2 usa o 2. Para alterar as atribuições, execute `Play-CoopSplitscreenVodka.bat --controllers` e depois abra o jogo novamente. Use `0` para deixar um jogador sem controle. As escolhas ficam em `runtime/controllers.local.json`, ignorado pelo Git.
+
+Controles que o VODKA lê exclusivamente por HID ou SDL podem aparecer desconectados no painel. A DLL já pode consultar as amostras separadas. O VODKA continua usando seu caminho normal de input para movimentar o personagem do jogo.
 
 ## Compilação
 

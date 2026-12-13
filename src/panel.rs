@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use crate::hotkey::ForegroundKey;
+use coop_splitscreen_vodka::input_bridge::{ENVIRONMENT_KEY, PlayerInput, Publisher};
 use std::{
     cell::Cell,
     fs::File,
@@ -27,8 +28,8 @@ use windows_sys::{
     w,
 };
 
-const WIDTH: i32 = 360;
-const HEIGHT: i32 = 156;
+const WIDTH: i32 = 408;
+const HEIGHT: i32 = 222;
 const MARGIN: i32 = 18;
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -43,11 +44,11 @@ struct ClientArea {
 struct Snapshot {
     width: i32,
     height: i32,
-    controllers: u8,
+    players: [PlayerInput; 4],
 }
 
 thread_local! {
-    static SNAPSHOT: Cell<Snapshot> = const { Cell::new(Snapshot { width: 0, height: 0, controllers: 0 }) };
+    static SNAPSHOT: Cell<Option<Snapshot>> = const { Cell::new(None) };
 }
 
 fn log(output: &mut File, message: std::fmt::Arguments<'_>) {
@@ -77,7 +78,7 @@ fn host_client(process: u32) -> Option<ClientArea> {
     }
     let width = client.right - client.left;
     let height = client.bottom - client.top;
-    (width >= WIDTH + 2 * MARGIN && height >= HEIGHT + 2 * MARGIN).then_some(ClientArea {
+    (width > 0 && height > 0).then_some(ClientArea {
         left: origin.x,
         top: origin.y,
         width,
@@ -85,13 +86,27 @@ fn host_client(process: u32) -> Option<ClientArea> {
     })
 }
 
-fn controllers() -> u8 {
-    (0..4).fold(0, |mask, slot| {
-        let mut state = XINPUT_STATE::default();
-        // SAFETY: the index is within XInput's four slots and state is writable.
-        let connected = unsafe { XInputGetState(slot, &mut state) } == 0;
-        mask | (u8::from(connected) << slot)
-    })
+fn sample(slot: u8, retry: &mut Instant, now: Instant) -> PlayerInput {
+    let neutral = PlayerInput { slot, ..PlayerInput::default() };
+    if slot == 0 || now < *retry { return neutral; }
+    let mut state = XINPUT_STATE::default();
+    // SAFETY: assignments validate the XInput slots as 1–4; the output is writable.
+    if unsafe { XInputGetState(u32::from(slot - 1), &mut state) } != 0 {
+        *retry = now + Duration::from_millis(500);
+        return neutral;
+    }
+    let pad = state.Gamepad;
+    PlayerInput {
+        connected: 1,
+        buttons: pad.wButtons,
+        left_trigger: pad.bLeftTrigger,
+        right_trigger: pad.bRightTrigger,
+        left_x: pad.sThumbLX,
+        left_y: pad.sThumbLY,
+        right_x: pad.sThumbRX,
+        right_y: pad.sThumbRY,
+        ..neutral
+    }
 }
 
 fn rgb(red: u8, green: u8, blue: u8) -> COLORREF {
@@ -145,17 +160,23 @@ fn paint(hwnd: HWND) {
         if !title_font.is_null() {
             DeleteObject(title_font);
         }
-        let snapshot = SNAPSHOT.get();
-        let slots = (0..4)
-            .filter(|slot| snapshot.controllers & (1 << slot) != 0)
-            .map(|slot| (slot + 1).to_string())
-            .collect::<Vec<_>>()
-            .join(", ");
         let body = rgb(201, 216, 227);
         label(dc, 47, concat!("Build  ", env!("COOP_BUILD_ID")), body);
-        label(dc, 67, &format!("Window client  {} × {}", snapshot.width, snapshot.height), body);
-        label(dc, 87, &format!("XInput controllers  {}", if slots.is_empty() { "none" } else { &slots }), body);
-        label(dc, 121, "F11  Close diagnostics", rgb(109, 219, 204));
+        if let Some(snapshot) = SNAPSHOT.get() {
+            label(dc, 67, &format!("Window client  {} × {}", snapshot.width, snapshot.height), body);
+            for (i, player) in snapshot.players.iter().enumerate() {
+                let entry = match (player.slot, player.connected) {
+                    (0, _) => "Unassigned".to_owned(),
+                    (slot, 0) => format!("XInput {slot}   Disconnected"),
+                    (slot, _) => format!(
+                        "XInput {slot}   Move {:+6}, {:+6}   Buttons {:04X}",
+                        player.left_x, player.left_y, player.buttons,
+                    ),
+                };
+                label(dc, 93 + i as i32 * 22, &format!("P{}   {entry}", i + 1), body);
+            }
+        }
+        label(dc, 192, "F11  Close diagnostics", rgb(109, 219, 204));
         if !original.is_null() {
             SelectObject(dc, original);
         }
@@ -175,8 +196,10 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, message: u32, wparam: WPARAM, l
     }
 }
 
-pub(crate) fn run_game(mut command: Command, mut output: File) -> io::Result<ExitStatus> {
+pub(crate) fn run_game(mut command: Command, mut output: File, slots: [u8; 4]) -> io::Result<ExitStatus> {
+    let mut publisher = Publisher::create()?;
     let mut child = command
+        .env(ENVIRONMENT_KEY, publisher.name())
         .stdin(Stdio::null())
         .stdout(output.try_clone()?)
         .stderr(output.try_clone()?)
@@ -186,7 +209,7 @@ pub(crate) fn run_game(mut command: Command, mut output: File) -> io::Result<Exi
     thread::scope(|scope| {
         if let Err(error) = thread::Builder::new().name("coop-diagnostics".into()).spawn_scoped(
             scope,
-            || run(process, &running, &mut output),
+            || run(process, &running, &mut output, slots, &mut publisher),
         ) {
             eprintln!("CoopSplitscreenVodka: diagnostics worker could not start: {error}");
         }
@@ -196,20 +219,22 @@ pub(crate) fn run_game(mut command: Command, mut output: File) -> io::Result<Exi
     })
 }
 
-fn run(process: u32, running: &AtomicBool, output: &mut File) {
-    let (window, module) = match create_window() {
-        Ok(window) => window,
-        Err(error) => {
-            log(output, format_args!("diagnostics window could not start: {error}"));
-            return;
+fn run(process: u32, running: &AtomicBool, output: &mut File, slots: [u8; 4], publisher: &mut Publisher) {
+    let panel = create_window();
+    match &panel {
+        Ok(_) => log(output, format_args!("diagnostics ready (F11), build {}", env!("COOP_BUILD_ID"))),
+        Err(error) => log(output, format_args!("diagnostics window could not start: {error}")),
+    }
+    log(output, format_args!("input bridge ready; XInput slots {slots:?}"));
+    let window = panel.as_ref().map_or(null_mut(), |(window, _)| *window);
+    panel_loop(window, process, running, output, slots, publisher);
+    publisher.publish(false, slots.map(|slot| PlayerInput { slot, ..Default::default() }));
+    if let Ok((window, module)) = panel {
+        // SAFETY: both resources belong to this thread and module.
+        unsafe {
+            DestroyWindow(window);
+            UnregisterClassW(w!("CoopSplitscreenVodka.Diagnostics"), module);
         }
-    };
-    log(output, format_args!("diagnostics ready (F11), build {}", env!("COOP_BUILD_ID")));
-    panel_loop(window, process, running, output);
-    // SAFETY: both resources belong to this thread and module.
-    unsafe {
-        DestroyWindow(window);
-        UnregisterClassW(w!("CoopSplitscreenVodka.Diagnostics"), module);
     }
 }
 
@@ -265,11 +290,11 @@ mod tests {
     }
 }
 
-fn panel_loop(window: HWND, process: u32, running: &AtomicBool, output: &mut File) {
+fn panel_loop(window: HWND, process: u32, running: &AtomicBool, output: &mut File, slots: [u8; 4], publisher: &mut Publisher) {
     let mut hotkey = ForegroundKey::default();
     let mut enabled = false;
     let mut shown = None;
-    let mut next_sample = Instant::now();
+    let mut retry = [Instant::now(); 4];
     let mut message = MSG::default();
     while running.load(Ordering::Relaxed) {
         // SAFETY: the window and messages belong to this thread.
@@ -282,27 +307,28 @@ fn panel_loop(window: HWND, process: u32, running: &AtomicBool, output: &mut Fil
             }
         }
         let target = host_client(process);
+        let now = Instant::now();
+        let players = std::array::from_fn(|i| {
+            if target.is_some() {
+                sample(slots[i], &mut retry[i], now)
+            } else {
+                PlayerInput { slot: slots[i], ..Default::default() }
+            }
+        });
+        let frame = publisher.publish(target.is_some(), players);
         // SAFETY: F11 is queried only while the VODKA child owns the foreground.
-        let key = target.map(|_| unsafe { GetAsyncKeyState(i32::from(VK_F11)) < 0 });
+        let key = target.filter(|_| !window.is_null()).map(|_| unsafe { GetAsyncKeyState(i32::from(VK_F11)) < 0 });
         if hotkey.pressed(key) {
             enabled = !enabled;
-            next_sample = Instant::now();
             log(output, format_args!("diagnostics {}", if enabled { "opened" } else { "closed" }));
         }
-        if let Some(area) = target.filter(|_| enabled) {
-            let now = Instant::now();
-            let previous = SNAPSHOT.get();
+        if let Some(area) = target.filter(|area| enabled && area.width >= WIDTH + 2 * MARGIN && area.height >= HEIGHT + 2 * MARGIN) {
             let snapshot = Snapshot {
                 width: area.width,
                 height: area.height,
-                controllers: if now >= next_sample {
-                    next_sample = now + Duration::from_millis(500);
-                    controllers()
-                } else {
-                    previous.controllers
-                },
+                players: frame.players,
             };
-            SNAPSHOT.set(snapshot);
+            let previous = SNAPSHOT.replace(Some(snapshot));
             // SAFETY: own window. Placement never activates it or captures input.
             unsafe {
                 if shown != Some(area) {
@@ -312,7 +338,7 @@ fn panel_loop(window: HWND, process: u32, running: &AtomicBool, output: &mut Fil
                         shown = Some(area);
                     }
                 }
-                if previous != snapshot {
+                if previous != Some(snapshot) {
                     InvalidateRect(window, null(), 0);
                 }
             }

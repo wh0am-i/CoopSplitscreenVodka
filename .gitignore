@@ -4,3 +4,4 @@
 /incoming/
 *.local
 paths.local.json
+controllers.local.json

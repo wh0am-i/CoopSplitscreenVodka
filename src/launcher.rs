@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 mod setup;
+mod controllers;
 
 #[cfg(windows)]
 mod hotkey;
@@ -209,15 +210,20 @@ fn apply_options(command: &mut Command, options: &Value) {
 }
 
 fn run() -> io::Result<ExitCode> {
-    enum Mode { Play, Check, Setup }
+    enum Mode { Play, Check, Setup, Controllers }
     let mode = match env::args_os().skip(1).collect::<Vec<_>>().as_slice() {
         [] => Mode::Play,
         [flag] if flag == "--check" => Mode::Check,
         [flag] if flag == "--setup" => Mode::Setup,
-        _ => return Err(invalid("Usage: Play-CoopSplitscreenVodka.bat [--check | --setup]")),
+        [flag] if flag == "--controllers" => Mode::Controllers,
+        _ => return Err(invalid("Usage: Play-CoopSplitscreenVodka.bat [--check | --setup | --controllers]")),
     };
     let executable = env::current_exe()?;
     let runtime = executable.parent().expect("launcher executable directory");
+    if matches!(mode, Mode::Controllers) {
+        controllers::configure(runtime)?;
+        return Ok(ExitCode::SUCCESS);
+    }
     let config = setup::load(runtime);
     if matches!(mode, Mode::Setup) {
         if let Err(error) = &config { eprintln!("Previous setup could not be read: {error}"); }
@@ -234,6 +240,7 @@ fn run() -> io::Result<ExitCode> {
     };
     let launch = Launch::from_config(config, runtime)?;
     let command = launch.command()?;
+    let slots = controllers::load(runtime)?;
     println!("CoopSplitscreenVodka {BUILD_ID}");
     println!("VODKA: {}", launch.exe.display());
     println!("Game: {}", launch.game_exe.display());
@@ -243,6 +250,7 @@ fn run() -> io::Result<ExitCode> {
     println!("Shader replacements: {}", launch.shaders.display());
     if let Some(bindings) = &launch.bindings { println!("Bindings: {}", bindings.display()); }
     println!("Arguments: {:?}", command.get_args().collect::<Vec<_>>());
+    println!("Player XInput slots: {slots:?} (0 = unassigned)");
     if matches!(mode, Mode::Check) {
         println!("Launch configuration verified.");
         return Ok(ExitCode::SUCCESS);
@@ -254,7 +262,7 @@ fn run() -> io::Result<ExitCode> {
     let output = File::create_new(&log)?;
     println!("Log: {}", log.display());
     #[cfg(windows)]
-    let status = panel::run_game(command, output)?;
+    let status = panel::run_game(command, output, slots)?;
     #[cfg(not(windows))]
     let status = {
         let mut command = command;

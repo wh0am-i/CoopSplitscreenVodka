@@ -1,0 +1,272 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use std::{
+    io,
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    ptr::{NonNull, null},
+    sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst},
+    time::{SystemTime, UNIX_EPOCH},
+};
+use windows_sys::Win32::{
+    Foundation::{ERROR_ALREADY_EXISTS, GetLastError, INVALID_HANDLE_VALUE},
+    System::{
+        Memory::{
+            CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS,
+            MapViewOfFile, OpenFileMappingW, PAGE_READWRITE, UnmapViewOfFile,
+        },
+        SystemInformation::GetTickCount64,
+    },
+};
+
+pub const ENVIRONMENT_KEY: &str = "COOP_SPLITSCREEN_VODKA_INPUT";
+const NAME_PREFIX: &str = "Local\\CoopSplitscreenVodka.Input.v1.";
+const MAGIC: u32 = u32::from_le_bytes(*b"CSV1");
+const STALE_AFTER_MS: u64 = 750;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct PlayerInput {
+    pub slot: u8,
+    pub connected: u8,
+    pub left_trigger: u8,
+    pub right_trigger: u8,
+    pub buttons: u16,
+    pub left_x: i16,
+    pub left_y: i16,
+    pub right_x: i16,
+    pub right_y: i16,
+    pub reserved: u16,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct InputFrame {
+    pub sequence: u32,
+    pub focused: u32,
+    pub players: [PlayerInput; 4],
+}
+
+const _: () = assert!(size_of::<InputFrame>() == 72);
+
+#[repr(C)]
+struct Page {
+    magic: AtomicU32,
+    sequence: AtomicU32,
+    focused: AtomicU32,
+    heartbeat: AtomicU64,
+    players: [[AtomicU32; 4]; 4],
+}
+
+fn pack(input: PlayerInput) -> [u32; 4] {
+    let axes = |x: i16, y: i16| u32::from(x as u16) | (u32::from(y as u16) << 16);
+    [
+        u32::from_le_bytes([input.slot, input.connected, input.left_trigger, input.right_trigger]),
+        u32::from(input.buttons),
+        axes(input.left_x, input.left_y),
+        axes(input.right_x, input.right_y),
+    ]
+}
+
+fn unpack([flags, buttons, left, right]: [u32; 4]) -> PlayerInput {
+    let [slot, connected, left_trigger, right_trigger] = flags.to_le_bytes();
+    PlayerInput {
+        slot, connected, left_trigger, right_trigger, buttons: buttons as u16,
+        left_x: left as i16, left_y: (left >> 16) as i16,
+        right_x: right as i16, right_y: (right >> 16) as i16, reserved: 0,
+    }
+}
+
+struct View {
+    page: NonNull<Page>,
+    _mapping: OwnedHandle,
+}
+
+// SAFETY: the mapping stays live until this owner drops it. Both process
+// views access every shared field through naturally aligned atomics.
+unsafe impl Send for View {}
+unsafe impl Sync for View {}
+
+impl View {
+    fn map(mapping: OwnedHandle, access: u32) -> io::Result<Self> {
+        // SAFETY: a live section handle and a view covering the shared page.
+        let view = unsafe { MapViewOfFile(mapping.as_raw_handle(), access, 0, 0, size_of::<Page>()) };
+        let page = NonNull::new(view.Value.cast()).ok_or_else(io::Error::last_os_error)?;
+        Ok(Self { page, _mapping: mapping })
+    }
+
+    fn page(&self) -> &Page {
+        // SAFETY: the pointer belongs to our mapped view and Page contains only atomics.
+        unsafe { self.page.as_ref() }
+    }
+}
+
+impl Drop for View {
+    fn drop(&mut self) {
+        // SAFETY: this owner unmaps its own view exactly once.
+        unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: self.page.as_ptr().cast() }); }
+    }
+}
+
+fn clock() -> u64 {
+    // SAFETY: reads the monotonic system uptime shared by both processes.
+    unsafe { GetTickCount64() }
+}
+
+pub struct Publisher {
+    name: String,
+    view: View,
+}
+
+impl Publisher {
+    pub fn create() -> io::Result<Self> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(io::Error::other)?;
+        let name = format!("{NAME_PREFIX}{}-{}", std::process::id(), now.as_nanos());
+        let wide: Vec<_> = name.encode_utf16().chain([0]).collect();
+        // SAFETY: no file backing, the byte size is nonzero, and wide is terminated.
+        let handle = unsafe {
+            CreateFileMappingW(INVALID_HANDLE_VALUE, null(), PAGE_READWRITE, 0, size_of::<Page>() as u32, wide.as_ptr())
+        };
+        if handle.is_null() { return Err(io::Error::last_os_error()); }
+        // SAFETY: query the create result before any other Windows call.
+        let existed = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+        // SAFETY: a valid handle returned by CreateFileMappingW, now owned here.
+        let mapping = unsafe { OwnedHandle::from_raw_handle(handle) };
+        if existed {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        let view = View::map(mapping, FILE_MAP_WRITE)?;
+        view.page().magic.store(MAGIC, SeqCst);
+        Ok(Self { name, view })
+    }
+
+    pub fn name(&self) -> &str { &self.name }
+
+    pub fn publish(&mut self, focused: bool, players: [PlayerInput; 4]) -> InputFrame {
+        let page = self.view.page();
+        page.sequence.fetch_add(1, SeqCst);
+        page.focused.store(u32::from(focused), SeqCst);
+        let players = players.map(|player| {
+            if focused && player.connected != 0 {
+                player
+            } else {
+                PlayerInput { slot: player.slot, ..PlayerInput::default() }
+            }
+        });
+        for (shared, player) in page.players.iter().zip(players) {
+            for (word, value) in shared.iter().zip(pack(player)) {
+                word.store(value, SeqCst);
+            }
+        }
+        page.heartbeat.store(clock(), SeqCst);
+        let sequence = page.sequence.fetch_add(1, SeqCst).wrapping_add(1);
+        InputFrame { sequence, focused: u32::from(focused), players }
+    }
+}
+
+pub struct Reader(View);
+
+impl Reader {
+    pub fn open(name: &str) -> io::Result<Self> {
+        let suffix = name.strip_prefix(NAME_PREFIX).unwrap_or_default();
+        if suffix.is_empty() || !suffix.bytes().all(|byte| byte.is_ascii_digit() || byte == b'-') {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let wide: Vec<_> = name.encode_utf16().chain([0]).collect();
+        // SAFETY: the name is terminated and this process requests read access only.
+        let handle = unsafe { OpenFileMappingW(FILE_MAP_READ, 0, wide.as_ptr()) };
+        if handle.is_null() { return Err(io::Error::last_os_error()); }
+        // SAFETY: transfer the valid handle returned by OpenFileMappingW.
+        let view = View::map(unsafe { OwnedHandle::from_raw_handle(handle) }, FILE_MAP_READ)?;
+        if view.page().magic.load(SeqCst) != MAGIC {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(Self(view))
+    }
+
+    pub fn read(&self) -> Option<InputFrame> {
+        self.read_at(clock())
+    }
+
+    fn read_at(&self, now: u64) -> Option<InputFrame> {
+        let page = self.0.page();
+        for _ in 0..3 {
+            let sequence = page.sequence.load(SeqCst);
+            if sequence & 1 != 0 { continue; }
+            let focused = page.focused.load(SeqCst);
+            let players = page.players.each_ref().map(|slot| unpack(slot.each_ref().map(|word| word.load(SeqCst))));
+            let heartbeat = page.heartbeat.load(SeqCst);
+            if sequence == page.sequence.load(SeqCst) {
+                return (heartbeat != 0 && now.saturating_sub(heartbeat) <= STALE_AFTER_MS)
+                    .then_some(InputFrame { sequence, focused, players });
+            }
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mapping_keeps_players_separate_and_neutralizes_on_focus_loss() {
+        let mut writer = Publisher::create().unwrap();
+        let reader = Reader::open(writer.name()).unwrap();
+        assert!(reader.read().is_none());
+        let first = PlayerInput { slot: 1, connected: 1, buttons: 0x1000, left_y: -32768, ..Default::default() };
+        let second = PlayerInput { slot: 4, connected: 1, right_y: 32767, left_trigger: 255, ..Default::default() };
+        let pad_inputs = [first, second, PlayerInput::default(), PlayerInput::default()];
+        let frame = writer.publish(true, pad_inputs);
+        assert_eq!(reader.read(), Some(frame));
+        assert_eq!(frame.players[..2], [first, second]);
+        assert_eq!(reader.read_at(clock() + STALE_AFTER_MS + 250), None);
+        writer.publish(false, pad_inputs);
+        let neutral = reader.read().unwrap();
+        assert_eq!(neutral.focused, 0);
+        assert_eq!(neutral.players[1], PlayerInput { slot: 4, ..Default::default() });
+    }
+
+    #[test]
+    #[ignore = "requires the compiled DLL path in COOP_TEST_MODULE"]
+    fn native_module_reads_input_from_another_process() {
+        use std::time::Duration;
+        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
+        let players = [
+            PlayerInput { slot: 3, connected: 1, left_x: 1234, ..Default::default() },
+            PlayerInput { slot: 1, connected: 1, right_trigger: 255, ..Default::default() },
+            PlayerInput::default(), PlayerInput::default(),
+        ];
+        if let Ok(name) = std::env::var(ENVIRONMENT_KEY) {
+            assert!(!name.is_empty());
+            use std::os::windows::ffi::OsStrExt;
+            let path = std::env::var_os("COOP_TEST_MODULE").expect("compiled DLL test path");
+            let wide: Vec<_> = path.encode_wide().chain([0]).collect();
+            // SAFETY: the harness passes the DLL it just built, as a terminated path.
+            let module = unsafe { LoadLibraryW(wide.as_ptr()) };
+            assert!(!module.is_null(), "{}", io::Error::last_os_error());
+            let address = unsafe { GetProcAddress(module, c"coop_splitscreen_vodka_read_inputs_v1".as_ptr().cast()) };
+            let address = address.expect("input ABI export");
+            type Read = unsafe extern "C" fn(*mut InputFrame, u32) -> i32;
+            // SAFETY: this is the versioned export with the same signature as this crate.
+            let read: Read = unsafe { std::mem::transmute(address) };
+            let mut frame = InputFrame::default();
+            let result = unsafe { read(&mut frame, size_of::<InputFrame>() as u32) };
+            assert_eq!(result, 1);
+            assert_eq!(frame.players, players);
+            return;
+        }
+
+        let mut publisher = Publisher::create().unwrap();
+        publisher.publish(true, players);
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "input_bridge::tests::native_module_reads_input_from_another_process"])
+            .env(ENVIRONMENT_KEY, publisher.name())
+            .spawn().unwrap();
+        while child.try_wait().unwrap().is_none() {
+            publisher.publish(true, players);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(child.wait().unwrap().success());
+    }
+}

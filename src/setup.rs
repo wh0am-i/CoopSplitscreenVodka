@@ -12,7 +12,7 @@ use std::{
 const FILENAME: &str = "paths.local.json";
 pub(crate) const GAME_EXE: &str = "game_scarlett_master.exe";
 
-fn read_json(path: &Path) -> io::Result<Option<Value>> {
+pub(crate) fn read_json(path: &Path) -> io::Result<Option<Value>> {
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -50,7 +50,7 @@ pub(crate) fn verify_directory(path: PathBuf, may_create: bool) -> io::Result<Pa
     }
 }
 
-fn answer(input: &mut impl BufRead, output: &mut impl Write, label: &str, hint: Option<&str>) -> io::Result<String> {
+pub(crate) fn answer(input: &mut impl BufRead, output: &mut impl Write, label: &str, hint: Option<&str>) -> io::Result<String> {
     write!(output, "{label}")?;
     if let Some(hint) = hint { write!(output, " [{hint}]")?; }
     write!(output, ": ")?;
@@ -130,15 +130,14 @@ fn collect(
     }))
 }
 
-fn save(runtime: &Path, config: &Value) -> io::Result<()> {
-    let destination = runtime.join(FILENAME);
-    let temp = runtime.join(format!("{FILENAME}.{}.tmp", std::process::id()));
+pub(crate) fn save(destination: &Path, config: &Value) -> io::Result<()> {
+    let temp = destination.with_extension(format!("json.{}.tmp", std::process::id()));
     let mut file = OpenOptions::new().write(true).create_new(true).open(&temp)?;
     let result = serde_json::to_writer_pretty(&mut file, config)
         .map_err(io::Error::from)
         .and_then(|()| file.sync_all());
     drop(file);
-    let result = result.and_then(|()| fs::rename(&temp, &destination));
+    let result = result.and_then(|()| fs::rename(&temp, destination));
     if result.is_err() { let _ = fs::remove_file(&temp); }
     result
 }
@@ -150,7 +149,7 @@ pub(crate) fn configure(runtime: &Path, previous: Option<Value>) -> io::Result<(
     });
     println!("CoopSplitscreenVodka setup. Press Enter to accept a suggested path.");
     let config = collect(runtime, base.unwrap_or_default(), &mut io::stdin().lock(), &mut io::stdout().lock())?;
-    save(runtime, &config)?;
+    save(&runtime.join(FILENAME), &config)?;
     println!("Setup saved. Run Play-CoopSplitscreenVodka.bat again to play.");
     Ok(())
 }
