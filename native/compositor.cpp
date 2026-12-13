@@ -1,0 +1,341 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include "dual_view.hpp"
+#include "story_state.hpp"
+
+#include <windows.h>
+#include <d3d12.h>
+#include <d3dcompiler.h>
+#include <dxgi1_4.h>
+#include <wrl/client.h>
+#include <shvi/shvi.hpp>
+
+#include <array>
+#include <cstdio>
+
+namespace coop {
+namespace {
+using Microsoft::WRL::ComPtr;
+
+constexpr char shader[] = R"(
+Texture2D<float4> Scene : register(t0);
+SamplerState SceneSampler : register(s0);
+cbuffer Crop : register(b0) { float VerticalScale; };
+struct Raster { float4 position : SV_Position; float2 uv : TEXCOORD0; };
+Raster vs(uint id : SV_VertexID) {
+    Raster p;
+    p.uv = float2((id & 1) * 2, (id & 2));
+    p.position = float4(p.uv * float2(2, -2) + float2(-1, 1), 0, 1);
+    return p;
+}
+float4 ps(Raster p) : SV_Target {
+    return Scene.Sample(SceneSampler, float2(p.uv.x, 0.5 + (p.uv.y - 0.5) * VerticalScale));
+}
+)";
+
+void diagnostic(const char* message) {
+    if (const auto* api = shvi::api()) api->log(message);
+    else std::fprintf(stderr, "%s\n", message);
+}
+
+bool shader_code(const char* entry, const char* profile, ComPtr<ID3DBlob>& bytecode) {
+    ComPtr<ID3DBlob> errors;
+    const auto result = D3DCompile(shader, sizeof(shader) - 1, "split", nullptr, nullptr,
+        entry, profile, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &bytecode, &errors);
+    if (FAILED(result) && errors) diagnostic(static_cast<const char*>(errors->GetBufferPointer()));
+    return SUCCEEDED(result);
+}
+
+void transition(ID3D12GraphicsCommandList& list, ID3D12Resource* texture,
+                D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
+    D3D12_RESOURCE_BARRIER barrier{};
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    barrier.Transition = {texture, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after};
+    list.ResourceBarrier(1, &barrier);
+}
+
+struct View {
+    ComPtr<ID3D12Resource> texture;
+    bool initialized{};
+    bool fresh{};
+};
+
+class Compositor {
+public:
+    bool initialize(ID3D12Device* device, const D3D12_RESOURCE_DESC& back) {
+        constexpr UINT descriptor_count = 2;
+        D3D12_DESCRIPTOR_HEAP_DESC descriptors{};
+        descriptors.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        descriptors.NumDescriptors = descriptor_count;
+        descriptors.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+        if (FAILED(device->CreateDescriptorHeap(&descriptors, IID_PPV_ARGS(&heap_)))) return false;
+        stride_ = device->GetDescriptorHandleIncrementSize(descriptors.Type);
+
+        auto scene = back;
+        scene.Flags = D3D12_RESOURCE_FLAG_NONE;
+        D3D12_HEAP_PROPERTIES properties{};
+        properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+        properties.CreationNodeMask = properties.VisibleNodeMask = 1;
+        D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+        srv.Format = scene.Format;
+        srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srv.Texture2D.MipLevels = 1;
+        auto cpu = heap_->GetCPUDescriptorHandleForHeapStart();
+        for (auto& view : views_) {
+            if (FAILED(device->CreateCommittedResource(&properties, D3D12_HEAP_FLAG_NONE, &scene,
+                D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&view.texture)))) return false;
+            device->CreateShaderResourceView(view.texture.Get(), &srv, cpu);
+            cpu.ptr += stride_;
+        }
+
+        D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0};
+        D3D12_ROOT_PARAMETER params[2]{};
+        params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[0].DescriptorTable = {1, &range};
+        params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        params[1].Constants = {0, 0, 1};
+        params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        D3D12_STATIC_SAMPLER_DESC sampler{};
+        sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+        sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+        sampler.MaxLOD = D3D12_FLOAT32_MAX;
+        sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        D3D12_ROOT_SIGNATURE_DESC root_desc{2, params, 1, &sampler, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+        ComPtr<ID3DBlob> root_blob, diagnostic;
+        if (FAILED(D3D12SerializeRootSignature(&root_desc, D3D_ROOT_SIGNATURE_VERSION_1, &root_blob, &diagnostic)) ||
+            FAILED(device->CreateRootSignature(0, root_blob->GetBufferPointer(), root_blob->GetBufferSize(),
+                IID_PPV_ARGS(&root_)))) return false;
+
+        ComPtr<ID3DBlob> vs, ps;
+        if (!shader_code("vs", "vs_5_0", vs) || !shader_code("ps", "ps_5_0", ps)) return false;
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC pipe{};
+        pipe.pRootSignature = root_.Get();
+        pipe.VS = {vs->GetBufferPointer(), vs->GetBufferSize()};
+        pipe.PS = {ps->GetBufferPointer(), ps->GetBufferSize()};
+        auto& blend = pipe.BlendState.RenderTarget[0];
+        blend.SrcBlend = blend.SrcBlendAlpha = D3D12_BLEND_ONE;
+        blend.DestBlend = blend.DestBlendAlpha = D3D12_BLEND_ZERO;
+        blend.BlendOp = blend.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+        blend.LogicOp = D3D12_LOGIC_OP_NOOP;
+        blend.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        pipe.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        pipe.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        pipe.RasterizerState.DepthClipEnable = TRUE;
+        pipe.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+        pipe.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        pipe.NumRenderTargets = 1;
+        pipe.RTVFormats[0] = scene.Format;
+        pipe.SampleMask = UINT_MAX;
+        pipe.SampleDesc.Count = 1;
+        if (FAILED(device->CreateGraphicsPipelineState(&pipe, IID_PPV_ARGS(&pipeline_)))) return false;
+        device_ = device;
+        dimensions_ = back;
+        return true;
+    }
+
+    bool matches(ID3D12Device* device, const D3D12_RESOURCE_DESC& back) const {
+        return device_ == device && dimensions_.Width == back.Width &&
+               dimensions_.Height == back.Height && dimensions_.Format == back.Format;
+    }
+
+    void clear() { for (auto& view : views_) view.fresh = false; }
+
+    void capture(ID3D12GraphicsCommandList& list, ID3D12Resource* back, unsigned side) {
+        auto& view = views_[side];
+        if (view.initialized) transition(list, view.texture.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_COPY_DEST);
+        transition(list, back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        list.CopyResource(view.texture.Get(), back);
+        transition(list, back, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        transition(list, view.texture.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        view.fresh = view.initialized = true;
+    }
+
+    bool compose(ID3D12GraphicsCommandList& list) {
+        if (!views_[0].fresh || !views_[1].fresh) return false;
+        const auto w = static_cast<UINT>(dimensions_.Width);
+        const auto h = dimensions_.Height;
+        ID3D12DescriptorHeap* heaps[] = {heap_.Get()};
+        list.SetDescriptorHeaps(1, heaps);
+        list.SetGraphicsRootSignature(root_.Get());
+        list.SetPipelineState(pipeline_.Get());
+        list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        auto resource = heap_->GetGPUDescriptorHandleForHeapStart();
+        for (unsigned side = 0; side < 2; ++side) {
+            const auto slice = horizontal(h, side);
+            D3D12_VIEWPORT viewport{0.0f, float(slice.top), float(w), float(slice.height), 0.0f, 1.0f};
+            const D3D12_RECT scissor{0, LONG(slice.top), LONG(w), LONG(slice.top + slice.height)};
+            const float vertical_crop = float(slice.height) / float(h);
+            list.RSSetViewports(1, &viewport);
+            list.RSSetScissorRects(1, &scissor);
+            list.SetGraphicsRootDescriptorTable(0, resource);
+            list.SetGraphicsRoot32BitConstants(1, 1, &vertical_crop, 0);
+            list.DrawInstanced(3, 1, 0, 0);
+            resource.ptr += stride_;
+        }
+        return true;
+    }
+
+private:
+    std::array<View, 2> views_{};
+    ComPtr<ID3D12DescriptorHeap> heap_;
+    ComPtr<ID3D12RootSignature> root_;
+    ComPtr<ID3D12PipelineState> pipeline_;
+    ID3D12Device* device_{};
+    D3D12_RESOURCE_DESC dimensions_{};
+    UINT stride_{};
+};
+}
+
+void Present(const shvi_present_info* info, void*) {
+    // ScriptHook serializes the callback and drains its queue before a resize
+    // or a new swap chain. The snapshot textures live on that same queue.
+    static Compositor compositor;
+    static CaptureGate gate;
+    static std::uint64_t observed_session{};
+    static bool reported{}, active{};
+    if (!display.load() || GetTickCount64() - heartbeat.load() > 750) {
+        if (active) { gate.reset(); compositor.clear(); active = false; }
+        return;
+    }
+    active = true;
+    if (!info || !info->swap_chain || !info->device || !info->command_list || info->height < 2) return;
+    const auto session_tag = session.load();
+    if (session_tag != observed_session) {
+        observed_session = session_tag;
+        gate.reset();
+        compositor.clear();
+        reported = false;
+    }
+
+    auto* chain = static_cast<IDXGISwapChain3*>(info->swap_chain);
+    auto* device = static_cast<ID3D12Device*>(info->device);
+    auto& list = *static_cast<ID3D12GraphicsCommandList*>(info->command_list);
+    ComPtr<ID3D12Resource> back;
+    if (FAILED(chain->GetBuffer(info->back_buffer_index, IID_PPV_ARGS(&back)))) return;
+    const auto desc = back->GetDesc();
+    if (desc.SampleDesc.Count != 1 || desc.Height != info->height || desc.Width != info->width) return;
+    if (!compositor.matches(device, desc)) {
+        Compositor next;
+        if (!next.initialize(device, desc)) {
+            if (!reported) diagnostic("split: could not initialize D3D12 composition");
+            reported = true;
+            return;
+        }
+        compositor = std::move(next);
+        gate.require_another_frame();
+    }
+    const auto ticket = confirmed.load();
+    if (gate.ready(ticket) && confirmed.load() == ticket) {
+        compositor.capture(list, back.Get(), static_cast<unsigned>(ticket & 1));
+        gate.captured();
+        captured.store(ticket);
+    }
+    if (compositor.compose(list) && !reported) {
+        diagnostic("split: horizontal output has independent P1 and P2 captures");
+        reported = true;
+    }
+}
+}
+
+#ifdef COOP_GPU_TEST
+int main() {
+    using Microsoft::WRL::ComPtr;
+    ComPtr<IDXGIFactory4> factory;
+    ComPtr<IDXGIAdapter> adapter;
+    ComPtr<ID3D12Device> device;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) ||
+        FAILED(factory->EnumWarpAdapter(IID_PPV_ARGS(&adapter))) ||
+        FAILED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)))) return 1;
+
+    D3D12_RESOURCE_DESC target{};
+    target.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    target.Width = 32;
+    target.Height = 25;
+    target.DepthOrArraySize = target.MipLevels = 1;
+    target.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    target.SampleDesc.Count = 1;
+    target.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    D3D12_HEAP_PROPERTIES gpu{};
+    gpu.Type = D3D12_HEAP_TYPE_DEFAULT;
+    gpu.CreationNodeMask = gpu.VisibleNodeMask = 1;
+    ComPtr<ID3D12Resource> back;
+    if (FAILED(device->CreateCommittedResource(&gpu, D3D12_HEAP_FLAG_NONE, &target,
+        D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&back)))) return 2;
+
+    D3D12_DESCRIPTOR_HEAP_DESC rtv_desc{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1};
+    ComPtr<ID3D12DescriptorHeap> rtv;
+    D3D12_COMMAND_QUEUE_DESC queue_desc{};
+    ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    if (FAILED(device->CreateDescriptorHeap(&rtv_desc, IID_PPV_ARGS(&rtv))) ||
+        FAILED(device->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(&queue))) ||
+        FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator))) ||
+        FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr,
+            IID_PPV_ARGS(&list)))) return 3;
+    const auto handle = rtv->GetCPUDescriptorHandleForHeapStart();
+    device->CreateRenderTargetView(back.Get(), nullptr, handle);
+    list->OMSetRenderTargets(1, &handle, FALSE, nullptr);
+    coop::Compositor split;
+    if (!split.initialize(device.Get(), target)) return 4;
+    constexpr float red[]{1, 0, 0, 1}, blue[]{0, 0, 1, 1};
+    list->ClearRenderTargetView(handle, red, 0, nullptr);
+    split.capture(*list.Get(), back.Get(), 0);
+    if (split.compose(*list.Get())) return 5;
+    list->ClearRenderTargetView(handle, blue, 0, nullptr);
+    split.capture(*list.Get(), back.Get(), 1);
+    if (!split.compose(*list.Get())) return 6;
+
+    UINT64 length = 0;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+    device->GetCopyableFootprints(&target, 0, 1, 0, &footprint, nullptr, nullptr, &length);
+    D3D12_RESOURCE_DESC buffer{};
+    buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    buffer.Width = length;
+    buffer.Height = buffer.DepthOrArraySize = buffer.MipLevels = 1;
+    buffer.SampleDesc.Count = 1;
+    buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    auto cpu = gpu;
+    cpu.Type = D3D12_HEAP_TYPE_READBACK;
+    ComPtr<ID3D12Resource> readback;
+    if (FAILED(device->CreateCommittedResource(&cpu, D3D12_HEAP_FLAG_NONE, &buffer,
+        D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readback)))) return 7;
+    coop::transition(*list.Get(), back.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    D3D12_TEXTURE_COPY_LOCATION source{};
+    source.pResource = back.Get();
+    source.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    D3D12_TEXTURE_COPY_LOCATION destination{};
+    destination.pResource = readback.Get();
+    destination.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    destination.PlacedFootprint = footprint;
+    list->CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
+    if (FAILED(list->Close())) return 8;
+    ComPtr<ID3D12Fence> fence;
+    if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) return 9;
+    ID3D12CommandList* commands[]{list.Get()};
+    queue->ExecuteCommandLists(1, commands);
+    if (FAILED(queue->Signal(fence.Get(), 1))) return 10;
+    HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!event) return 11;
+    const bool done = SUCCEEDED(fence->SetEventOnCompletion(1, event)) &&
+                      WaitForSingleObject(event, 8000) == WAIT_OBJECT_0;
+    CloseHandle(event);
+    if (!done) return 12;
+
+    void* bytes{};
+    D3D12_RANGE range{0, static_cast<SIZE_T>(length)};
+    if (FAILED(readback->Map(0, &range, &bytes))) return 13;
+    const auto pixel = [&](unsigned row) {
+        return static_cast<const std::uint8_t*>(bytes) + footprint.Offset + row * footprint.Footprint.RowPitch + 16 * 4;
+    };
+    const auto* top = pixel(11);
+    const auto* bottom = pixel(12);
+    const bool separate = top[0] > 240 && top[2] < 15 && bottom[0] < 15 && bottom[2] > 240;
+    const D3D12_RANGE unchanged{0, 0};
+    readback->Unmap(0, &unchanged);
+    return separate ? 0 : 14;
+}
+#endif

@@ -1,0 +1,26 @@
+cmake_minimum_required(VERSION 3.24)
+project(CoopSplitscreenVodkaNative LANGUAGES CXX)
+
+set(SHVI_SDK "" CACHE PATH "ScriptHook VI v0.5.0 sdk/include")
+if(NOT EXISTS "${SHVI_SDK}/shvi/shvi.h")
+    message(FATAL_ERROR "Set SHVI_SDK to the pinned ScriptHook VI sdk/include directory.")
+endif()
+
+enable_testing()
+add_library(coop_story SHARED story.cpp compositor.cpp)
+target_compile_features(coop_story PRIVATE cxx_std_20)
+target_compile_definitions(coop_story PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_include_directories(coop_story PRIVATE "${SHVI_SDK}")
+target_link_libraries(coop_story PRIVATE d3d12 dxgi d3dcompiler)
+set_target_properties(coop_story PROPERTIES OUTPUT_NAME CoopSplitscreenStory SUFFIX .asi)
+
+add_executable(dual_view_tests dual_view_tests.cpp)
+target_compile_features(dual_view_tests PRIVATE cxx_std_20)
+add_test(NAME dual_view COMMAND dual_view_tests)
+
+add_executable(horizontal_gpu_test compositor.cpp)
+target_compile_features(horizontal_gpu_test PRIVATE cxx_std_20)
+target_compile_definitions(horizontal_gpu_test PRIVATE COOP_GPU_TEST WIN32_LEAN_AND_MEAN NOMINMAX)
+target_include_directories(horizontal_gpu_test PRIVATE "${SHVI_SDK}")
+target_link_libraries(horizontal_gpu_test PRIVATE d3d12 dxgi d3dcompiler)
+add_test(NAME horizontal_gpu COMMAND horizontal_gpu_test)

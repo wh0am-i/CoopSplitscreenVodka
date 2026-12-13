@@ -139,6 +139,29 @@ impl Launch {
         }
         Ok(command)
     }
+
+    fn split_command(&mut self, runtime: &Path, slots: [u8; 4]) -> io::Result<Command> {
+        if !(1..=4).contains(&slots[0]) || slots[1] != controllers::KEYBOARD {
+            return Err(invalid("The split-screen prototype needs XInput for P1 and keyboard for P2. Set both using --controllers."));
+        }
+        self.mods = runtime.join("split").join(BUILD_ID);
+        self.module = self.mods.join(format!("CoopSplitscreenVodka-{BUILD_ID}.dll"));
+        for file in [
+            self.module.clone(),
+            self.mods.join("ScriptHookVI.dll"),
+            self.mods.join("shvi").join("plugins").join("CoopSplitscreenStory.asi"),
+            self.mods.join("shvi").join("natives").join("1794606036.json"),
+        ] {
+            require_file(&file)?;
+        }
+        let mut command = self.command()?;
+        command
+            .env("COOP_SPLITSCREEN_INPUT_MODULE", &self.module)
+            .env("LARP_FRAME_GENERATION", "off")
+            .env_remove("LARP_XESS_FG")
+            .env("LARP_MNK", "0");
+        Ok(command)
+    }
 }
 
 fn console(options: &Value) -> io::Result<&str> {
@@ -215,12 +238,14 @@ fn apply_options(command: &mut Command, options: &Value) {
 
 fn run() -> io::Result<ExitCode> {
     enum Mode { Play, Check, Setup, Controllers }
-    let mode = match env::args_os().skip(1).collect::<Vec<_>>().as_slice() {
-        [] => Mode::Play,
-        [flag] if flag == "--check" => Mode::Check,
-        [flag] if flag == "--setup" => Mode::Setup,
-        [flag] if flag == "--controllers" => Mode::Controllers,
-        _ => return Err(invalid("Usage: Play-CoopSplitscreenVodka.bat [--check | --setup | --controllers]")),
+    let (mode, split) = match env::args_os().skip(1).collect::<Vec<_>>().as_slice() {
+        [] => (Mode::Play, false),
+        [flag] if flag == "--split" => (Mode::Play, true),
+        [flag] if flag == "--check" => (Mode::Check, false),
+        [flag] if flag == "--setup" => (Mode::Setup, false),
+        [flag] if flag == "--controllers" => (Mode::Controllers, false),
+        [flag, check] if flag == "--split" && check == "--check" => (Mode::Check, true),
+        _ => return Err(invalid("Usage: Play-CoopSplitscreenVodka.bat [--split [--check] | --check | --setup | --controllers]")),
     };
     let executable = env::current_exe()?;
     let runtime = executable.parent().expect("launcher executable directory");
@@ -242,13 +267,16 @@ fn run() -> io::Result<ExitCode> {
         }
         None => return Err(invalid("Run Play-CoopSplitscreenVodka.bat --setup first.")),
     };
-    let launch = Launch::from_config(config, runtime)?;
-    let command = launch.command()?;
+    let mut launch = Launch::from_config(config, runtime)?;
     let slots = controllers::load(runtime)?;
+    let command = if split { launch.split_command(runtime, slots)? } else { launch.command()? };
     println!("CoopSplitscreenVodka {BUILD_ID}");
     println!("VODKA: {}", launch.exe.display());
     println!("Game: {}", launch.game_exe.display());
     println!("Module: {}", launch.module.display());
+    if split {
+        println!("ScriptHook log: {}", launch.mods.join("shvi").join("shvi.log").display());
+    }
     println!("Cache: {}", launch.cache.display());
     println!("Data: {}", launch.data.display());
     println!("Shader replacements: {}", launch.shaders.display());

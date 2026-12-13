@@ -2,6 +2,7 @@
 /runtime/
 /logs/
 /incoming/
+/native-build/
 *.local
 paths.local.json
 controllers.local.json

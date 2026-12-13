@@ -1,6 +1,6 @@
 # CoopSplitscreenVodka
 
-Projeto independente de multiplayer local em tela dividida para GTA VI no VODKA. A integração com o carregador de módulos do VODKA 0.7.0 já está disponível. A criação de jogadores, as câmeras e a tela dividida pertencem às próximas fases.
+Projeto independente de multiplayer local em tela dividida para GTA VI no VODKA. O protótipo experimental de dois jogadores usa o executável original do VODKA 0.7.0 e o ScriptHook VI v0.5.0.
 
 ## Launcher
 
@@ -35,9 +35,17 @@ runtime/
 
 O Cargo gera o executável e `coop_splitscreen_vodka.dll` em `target/release`. Use o nome indicado acima ao preparar a DLL. Cada build tem seu próprio diretório de mods para o launcher selecionar só a versão correspondente.
 
+## Protótipo horizontal
+
+1. Em `Play-CoopSplitscreenVodka.bat --controllers`, atribua um controle XInput ao P1 e `teclado` ao P2. O protótipo desativa o teclado/mouse nativo do VODKA para reservar o teclado ao P2. Use o controle do P1 para entrar no Modo História.
+2. Execute `Play-CoopSplitscreenVodka.bat --split` e vá a uma área aberta em exploração livre. Use F12 para inserir ou remover o P2.
+3. A metade de cima usa a câmera do P1. A de baixo segue um personagem recém-criado, controlado com WASD e as setas para girar a câmera. O primeiro protótipo alterna as renderizações e mantém a última imagem de cada câmera. Em movimento, as metades podem representar instantes diferentes.
+
+O modo experimental usa um diretório separado e desativa geração de quadros para compor apenas imagens renderizadas pelo jogo. Veja [build e diagnóstico do módulo nativo](docs/split-prototype.md).
+
 ## Próximos marcos
 
-O próximo marco é observar a criação e a atualização dos contextos de personagem e separar a preparação da cena da atualização do mundo. A primeira prova em jogo deverá ligar P2 a seu próprio personagem, entrada e câmera e compor duas vistas de uma única simulação. O P1 mantém a identidade usada pelo Modo História. Veja o [mapa da integração](docs/runtime.md) para as hipóteses em investigação.
+O P1 mantém a identidade usada pelo Modo História. Os próximos marcos são verificar o comportamento em jogo, alinhar as duas vistas à mesma atualização do mundo e ampliar o roteamento de controles. Veja o [mapa da integração](docs/runtime.md) para as hipóteses em investigação.
 
 ## Créditos
 

@@ -1,0 +1,68 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#pragma once
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+
+namespace coop {
+struct Point {
+    float x{}, y{}, z{};
+};
+
+inline Point operator+(Point a, Point b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
+inline Point operator*(Point p, float scale) { return {p.x * scale, p.y * scale, p.z * scale}; }
+inline float distance_squared(Point a, Point b) {
+    const auto dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z;
+    return dx * dx + dy * dy + dz * dz;
+}
+
+struct Orbit {
+    float yaw{};
+    float pitch{0.24f};
+
+    void look(float horizontal, float vertical, float seconds) {
+        yaw = std::remainder(yaw - horizontal * seconds * 2.25f, 6.2831853f);
+        pitch = std::clamp(pitch - vertical * seconds * 1.65f, -0.45f, 1.05f);
+    }
+    Point forward() const { return {-std::sin(yaw), std::cos(yaw), 0}; }
+    Point right() const { return {std::cos(yaw), std::sin(yaw), 0}; }
+    Point focus(Point feet) const { return feet + Point{0, 0, 1.25f}; }
+    Point eye(Point feet) const {
+        return focus(feet) + forward() * (-4.6f * std::cos(pitch)) + Point{0, 0, 4.6f * std::sin(pitch)};
+    }
+};
+
+inline float stick(std::int16_t raw) {
+    const float n = std::clamp(static_cast<float>(raw) / 32767.0f, -1.0f, 1.0f);
+    return std::copysign(std::max(0.0f, (std::abs(n) - 0.18f) / 0.82f), n);
+}
+
+struct Slice {
+    unsigned top{}, height{};
+};
+inline Slice horizontal(unsigned height, unsigned side) {
+    const unsigned split = height / 2;
+    return side == 0 ? Slice{0, split} : Slice{split, height - split};
+}
+
+// Present samples are eligible only after the script confirmed the expected
+// camera and that same ticket was visible to two consecutive present callbacks.
+// A fresh ticket always invalidates an observation of the prior camera.
+class CaptureGate {
+public:
+    void reset() { ticket_ = 0; sample_for_ = 0; seen_ = 0; }
+    void require_another_frame() { sample_for_ = 0; seen_ = 0; }
+    bool ready(std::uint64_t ticket) {
+        if (!ticket) { reset(); return false; }
+        if (ticket != ticket_) { ticket_ = ticket; seen_ = 0; }
+        if (sample_for_ == ticket) return false;
+        return ++seen_ >= 2;
+    }
+    void captured() { sample_for_ = ticket_; }
+
+private:
+    std::uint64_t ticket_{}, sample_for_{};
+    unsigned seen_{};
+};
+}

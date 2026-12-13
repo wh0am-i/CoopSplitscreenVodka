@@ -15,7 +15,7 @@ O launcher lê o teclado ou os slots XInput atribuídos enquanto o VODKA tem o f
 
 O painel também observa o P1 em leitura. O endereço registrado pelo VODKA orienta a busca no processo filho. Antes de ler o indicador de P1 e os estados de pausa, o launcher exige o hash da build conhecida, cabeçalho PE compatível e uma assinatura do código de câmera. `P1 present` indica um contexto principal presente com os estados de pausa observados desativados. A observação ainda precisa ser conferida em uma sessão de jogo.
 
-A prova de P2 terá um novo personagem no mesmo mundo, um dispositivo exclusivo para pilotá-lo através do mod e uma câmera em terceira pessoa seguindo esse personagem. O P1 mantém a identidade do Modo História. O registro do controlador de P2 e a preparação de uma segunda vista continuam em investigação.
+O [protótipo horizontal](split-prototype.md) usa a API `ped_create` do ScriptHook VI para pedir um novo personagem e um contexto de entrada e câmera do módulo. A próxima investigação é preparar duas vistas da mesma atualização do mundo e separar mais rotas físicas no host.
 
 ## Hipóteses
 
