@@ -53,7 +53,7 @@ No F8, selecione em **P2 save slot** o slot que você carregou no Modo História
 
 Com o P2 ativo, salve no mesmo slot e retorne à exploração livre. Cada versão confirmada pelo VODKA recebe um arquivo de progresso do mod ao lado dos dados do título. Ele guarda a carteira, o visual escolhido, as armas do catálogo do mod, a arma selecionada e a munição do P2. O save nativo continua pertencendo ao Modo História do P1.
 
-O fogo amigo fica habilitado durante a sessão. Para o P2, mire com o gatilho esquerdo ou botão direito do mouse e dispare com o gatilho direito ou botão esquerdo. Use Y no controle ou E no teclado para alternar entre as armas disponíveis. A restauração cobre os presets e o catálogo atual do mod. Compras, roupas por peça e inventários de missão do Modo História ainda exigem integração própria.
+O fogo amigo fica habilitado durante a sessão. Para o P2, pule com Espaço ou A e use F ou Y para entrar num assento livre de um veículo próximo e sair dele. A direção de veículos pelo P2 segue pendente. Mire com o gatilho esquerdo ou botão direito do mouse e dispare com o gatilho direito ou botão esquerdo. Use LB no controle ou E no teclado para alternar entre as armas disponíveis. A restauração cobre os presets e o catálogo atual do mod. Compras, roupas por peça e inventários de missão do Modo História ainda exigem integração própria.
 
 ## Próximos marcos
 

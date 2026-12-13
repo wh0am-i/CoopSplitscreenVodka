@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "player_profile.hpp"
+#include "viewport_camera.hpp"
 
 #include <shvi/natives_full.hpp>
 #include <shvi/shvi.hpp>
@@ -119,11 +120,11 @@ void PlayerProfile::update(shvi_entity_ref actor, Point feet, const Orbit& orbit
         }
     }
     switch_held_ = switch_weapon;
-    if (!aim || !fire || !equipped_[state_.selected] || !state_.ammo[state_.selected] || now - last_shot_ < 250) return;
+    if (!fire || !equipped_[state_.selected] || !state_.ammo[state_.selected] || now - last_shot_ < 250) return;
 
-    const auto direction = orbit.forward() * std::cos(orbit.pitch) + Point{0, 0, -std::sin(orbit.pitch)};
-    const auto muzzle = feet + Point{0, 0, 1.35f} + orbit.forward() * 0.7f;
-    N::MISC::SHOOT_SINGLE_BULLET_BETWEEN_COORDS(vec(muzzle), vec(muzzle + direction * 90.0f),
+    const auto view = orbit_pose(orbit, feet, aim);
+    const auto muzzle = view.eye + view.forward * 5.3f;
+    N::MISC::SHOOT_SINGLE_BULLET_BETWEEN_COORDS(vec(muzzle), vec(muzzle + view.forward * 90.0f),
         22, true, arsenal[state_.selected], actor, false, -1.0f, false);
     --state_.ammo[state_.selected];
     last_shot_ = now;

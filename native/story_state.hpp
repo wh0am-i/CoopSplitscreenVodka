@@ -16,6 +16,7 @@ inline std::atomic<bool> composed{};
 inline std::atomic<bool> p2_aiming{};
 inline std::atomic<std::uint64_t> heartbeat{};
 inline std::atomic<std::uint64_t> presents{};
+inline std::atomic<unsigned> viewport_passes{};
 
 struct MenuFrame {
     std::uint32_t revision, selected;

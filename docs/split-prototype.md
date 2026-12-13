@@ -12,7 +12,7 @@ O backend SDL de gamepad do VODKA recebe o adaptador em `runtime/host-input/SDL3
 
 ## Renderização
 
-O protótipo alterna a câmera solicitada, espera a confirmação do jogo e captura vistas em apresentações consecutivas. O compositor só desenha a divisão depois de capturar uma vista confirmada de cada câmera. A faixa superior e a inferior recebem texturas diferentes, com recorte vertical para preservar a proporção. A simulação segue o relógio normal do jogo. Cada região é atualizada em instantes distintos e o HUD nativo ainda pertence ao P1.
+O protótipo usa o viewport de exploração e alterna entre o quadro original do P1 e um quadro com o ponto de vista do P2. O módulo valida as assinaturas e as chamadas da build antes de alterar as cópias temporárias da pose usadas na preparação da cena, na seleção de objetos visíveis e na publicação do viewport. A câmera usada pela locomoção do P1 permanece a do jogo. O compositor desenha a divisão depois de receber um quadro confirmado para cada jogador. A faixa superior e a inferior recebem texturas diferentes, com recorte vertical para preservar a proporção. A simulação segue o relógio normal do jogo. Cada região é atualizada em instantes distintos e o HUD nativo pertence ao P1. [Referência de viewport do 4PlayersCoop para VODKA](https://github.com/ToxiCreep/4PlayersCoopVodka0.6.0)
 
 Quando o script observa uma pausa, suspende a composição, devolve a câmera ao jogo e conserva o P2 para retomar com novas capturas. A remoção explícita ou a saída da exploração fecha a composição e libera a entidade e a câmera do P2.
 

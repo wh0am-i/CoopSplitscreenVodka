@@ -17,12 +17,6 @@ inline float distance_squared(Point a, Point b) {
     return dx * dx + dy * dy + dz * dz;
 }
 
-inline bool gameplay_view_matches(bool gameplay, bool scripted, float gameplay_error,
-                                  float scripted_error) {
-    return !scripted &&
-           (gameplay || (gameplay_error >= 0.0f && gameplay_error < 1.0f && scripted_error >= 4.0f));
-}
-
 struct Orbit {
     float yaw{};
     float pitch{0.24f};

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "dual_view.hpp"
+#include "viewport_camera.hpp"
 
 int main() {
     const auto top = coop::horizontal(1081, 0);
@@ -26,9 +27,11 @@ int main() {
     deadline.begin(4600, 100);
     if (deadline.expired(4601, 101)) return 8;
 
-    if (!coop::gameplay_view_matches(true, false, -1, -1) ||
-        !coop::gameplay_view_matches(false, false, 0.25f, 9.0f) ||
-        coop::gameplay_view_matches(false, false, 0.25f, 0.5f) ||
-        coop::gameplay_view_matches(false, true, 0.25f, 9.0f)) return 9;
+    const auto pose = coop::orbit_pose(orbit, p2);
+    if (coop::distance_squared(pose.eye, orbit.eye(p2)) > 0.001f ||
+        coop::distance_squared(pose.eye + pose.forward * 4.6f, orbit.focus(p2)) > 0.001f) return 9;
+    const auto aimed = coop::orbit_pose(orbit, p2, true);
+    if (coop::distance_squared(aimed.eye, pose.eye) < 0.5f ||
+        coop::distance_squared(aimed.forward, pose.forward) > 0.001f) return 10;
     return 0;
 }
