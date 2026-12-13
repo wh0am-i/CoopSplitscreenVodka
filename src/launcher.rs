@@ -2,13 +2,20 @@
 
 mod setup;
 
+#[cfg(windows)]
+mod hotkey;
+#[cfg(windows)]
+mod panel;
+
 use serde_json::Value;
+#[cfg(not(windows))]
+use std::process::Stdio;
 use std::{
     env,
     fs::{self, File},
     io,
     path::{Path, PathBuf},
-    process::{Command, ExitCode, Stdio},
+    process::{Command, ExitCode},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -226,7 +233,7 @@ fn run() -> io::Result<ExitCode> {
         None => return Err(invalid("Run Play-CoopSplitscreenVodka.bat --setup first.")),
     };
     let launch = Launch::from_config(config, runtime)?;
-    let mut command = launch.command()?;
+    let command = launch.command()?;
     println!("CoopSplitscreenVodka {BUILD_ID}");
     println!("VODKA: {}", launch.exe.display());
     println!("Game: {}", launch.game_exe.display());
@@ -246,7 +253,13 @@ fn run() -> io::Result<ExitCode> {
     let log = logs.join(format!("vodka-{BUILD_ID}-{}-{}.log", time.as_millis(), std::process::id()));
     let output = File::create_new(&log)?;
     println!("Log: {}", log.display());
-    let status = command.stdin(Stdio::null()).stdout(output.try_clone()?).stderr(output).status()?;
+    #[cfg(windows)]
+    let status = panel::run_game(command, output)?;
+    #[cfg(not(windows))]
+    let status = {
+        let mut command = command;
+        command.stdin(Stdio::null()).stdout(output.try_clone()?).stderr(output).status()?
+    };
     if !status.success() {
         eprintln!("VODKA exited with {status}. See {}", log.display());
     }

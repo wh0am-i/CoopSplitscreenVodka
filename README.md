@@ -1,6 +1,6 @@
 # CoopSplitscreenVodka
 
-Projeto independente de multiplayer local em tela dividida para GTA VI no VODKA. A primeira entrega valida a integração com o carregador de módulos do VODKA 0.7.0. A criação de jogadores, as câmeras e a renderização em tela dividida pertencem às próximas fases.
+Projeto independente de multiplayer local em tela dividida para GTA VI no VODKA. A integração com o carregador de módulos do VODKA 0.7.0 já está disponível. A criação de jogadores, as câmeras e a tela dividida pertencem às próximas fases.
 
 ## Launcher
 
@@ -9,6 +9,8 @@ Na primeira execução, `Play-CoopSplitscreenVodka.bat` abre o setup. Informe ou
 O setup salva as escolhas em `runtime/paths.local.json`, ignorado pelo Git. Para refazê-lo, execute `Play-CoopSplitscreenVodka.bat --setup`. Ao terminar, abra o BAT novamente para jogar. Nesse momento, o launcher usa os caminhos salvos, procura os runtimes gráficos opcionais nas instalações selecionadas e carrega a DLL do projeto via `LARP_MODS_DIR`. Cada execução escreve um log próprio em `runtime/logs`.
 
 Use `Play-CoopSplitscreenVodka.bat --check` para conferir executável, argumentos, cache e DLL da build sem abrir o jogo. No teste manual, execute o BAT sem argumentos. O log deve indicar `Mod CoopSplitscreenVodka-<build> loaded` e o caminho da DLL. Esse registro comprova que o VODKA carregou a DLL específica da build. A DLL desta fase exporta um identificador para verificação isolada.
+
+Durante o jogo em janela ou sem bordas, pressione **F11** para abrir ou fechar o painel de diagnóstico. O painel mostra o identificador da build, o tamanho da área da janela e os slots XInput conectados. Controles que o VODKA lê por HID ou SDL podem aparecer só no VODKA. O painel acompanha a janela do jogo e some quando outro aplicativo recebe o foco.
 
 ## Compilação
 
@@ -33,7 +35,7 @@ O Cargo gera o executável e `coop_splitscreen_vodka.dll` em `target/release`. U
 
 ## Próximos marcos
 
-A integração usa o carregador nativo do VODKA. O próximo marco é localizar os pontos de criação e atualização dos contextos locais de jogador e o limite entre simulação do mundo e renderização. A primeira prova em jogo deverá ligar P2 a seu próprio personagem, entrada e câmera e compor duas vistas de uma única simulação. O P1 mantém a identidade usada pelo Modo História. Recursos como inventário, HUD e roda de armas dependem de identificar quais estados pertencem ao jogador e quais são globais.
+O próximo marco é observar a criação e a atualização dos contextos de personagem e separar a preparação da cena da atualização do mundo. A primeira prova em jogo deverá ligar P2 a seu próprio personagem, entrada e câmera e compor duas vistas de uma única simulação. O P1 mantém a identidade usada pelo Modo História. Veja o [mapa da integração](docs/runtime.md) para as hipóteses em investigação.
 
 ## Créditos
 
