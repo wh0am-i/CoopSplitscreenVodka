@@ -17,6 +17,12 @@ inline float distance_squared(Point a, Point b) {
     return dx * dx + dy * dy + dz * dz;
 }
 
+inline bool gameplay_view_matches(bool gameplay, bool scripted, float gameplay_error,
+                                  float scripted_error) {
+    return !scripted &&
+           (gameplay || (gameplay_error >= 0.0f && gameplay_error < 1.0f && scripted_error >= 4.0f));
+}
+
 struct Orbit {
     float yaw{};
     float pitch{0.24f};
@@ -45,6 +51,26 @@ inline Slice horizontal(unsigned height, unsigned side) {
     const unsigned split = height / 2;
     return side == 0 ? Slice{0, split} : Slice{split, height - split};
 }
+
+// A stalled render cannot spend the frame budget while there are no presents.
+// The longer limit still lets the script release a camera when output stops.
+class ViewDeadline {
+public:
+    void begin(std::uint64_t time, std::uint64_t presents) {
+        start_time_ = time;
+        start_presents_ = presents;
+    }
+
+    std::uint64_t frames(std::uint64_t presents) const { return presents - start_presents_; }
+
+    bool expired(std::uint64_t time, std::uint64_t presents) const {
+        const auto elapsed = time - start_time_;
+        return elapsed >= 4500 || (elapsed >= 1050 && frames(presents) >= 24);
+    }
+
+private:
+    std::uint64_t start_time_{}, start_presents_{};
+};
 
 // Present samples are eligible only after the script confirmed the expected
 // camera and that same ticket was visible to two consecutive present callbacks.

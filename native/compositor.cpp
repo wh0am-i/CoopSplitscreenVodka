@@ -280,6 +280,7 @@ void Present(const shvi_present_info* info, void*) {
     static std::uint64_t observed_session{};
     static bool reported{}, active{}, menu_drawn{};
     if (!info || !info->swap_chain || !info->device || !info->command_list || info->height < 2) return;
+    presents.fetch_add(1, std::memory_order_relaxed);
     if (poll_menu_key) poll_menu_key();
     MenuFrame menu{};
     const bool menu_open = read_menu && read_menu(&menu, sizeof(menu)) && menu.selected != 0;

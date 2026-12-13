@@ -31,7 +31,7 @@ using ToggleMenu = void (*)();
 
 enum class Status : std::uint16_t {
     Idle = 1, Adding, Preparing, Split, Removing, NeedStory,
-    DeviceLost, SpawnFailed, CameraFailed, LeftStory, Paused,
+    DeviceLost, SpawnFailed, CameraFailed, LeftStory, Paused, Recovering,
 };
 
 constexpr auto kBuild = 1794606036u;
@@ -134,10 +134,14 @@ public:
             return;
         }
         N::PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS(actor_, true);
+        N::CAM::SET_CAM_FOV(camera_, 56.0f);
         orbit_.yaw = heading;
         last_tick_ = GetTickCount64();
         last_task_ = 0;
-        begin_views();
+        retry_at_ = 0;
+        recovery_attempts_ = 0;
+        have_script_pose_ = false;
+        begin_views(last_tick_);
         log("split: P2 orbit camera ready");
     }
 
@@ -173,8 +177,7 @@ public:
         if (current_scene == Scene::Pause) {
             if (status_ != Status::Paused) {
                 restore_view();
-                if (moving_ && present(actor_)) N::TASK::TASK_STAND_STILL(actor_, 250);
-                moving_ = false;
+                pause_movement();
                 status_ = Status::Paused;
             }
             return;
@@ -185,42 +188,52 @@ public:
             return;
         }
         const auto now = GetTickCount64();
-        if (status_ == Status::Paused) {
-            last_tick_ = now;
-            begin_views();
-        }
         coop::heartbeat.store(now);
         const auto dt = std::min(0.1f, static_cast<float>(now - last_tick_) * 0.001f);
         last_tick_ = now;
+        if (status_ == Status::Paused || status_ == Status::Recovering) {
+            if (now < retry_at_) return;
+            const auto view = observe_view(false);
+            if (view.scripted) {
+                release_script_camera();
+                retry_at_ = now + 500;
+                return;
+            }
+            if (!view.matches(false)) return;
+            begin_views(now);
+        }
         InputFrame frame{};
         if (read_inputs(&frame, sizeof(frame)) == 0 || !frame.focused || !frame.players[1].connected) {
             frame = {};
         }
         const auto& input = frame.players[1];
         const auto feet = point(N::ENTITY::GET_ENTITY_COORDS(actor_, true));
-        if (!finite(feet)) { stop(Status::CameraFailed); return; }
+        if (!finite(feet)) {
+            recover_view(now, "P2 position unavailable");
+            return;
+        }
         orbit_.look(coop::stick(input.right_x), coop::stick(input.right_y), dt);
         walk(input, feet, now);
 
-        const auto eye = orbit_.eye(feet);
-        N::CAM::SET_CAM_COORD(camera_, vec(eye), false);
-        N::CAM::POINT_CAM_AT_COORD(camera_, vec(orbit_.focus(feet)));
-        N::CAM::SET_CAM_FOV(camera_, 56.0f);
-
         if (coop::captured.load() == ticket_) {
-            requested_p2_ = !requested_p2_;
-            N::CAM::SET_CAM_ACTIVE(camera_, requested_p2_);
-            N::CAM::RENDER_SCRIPT_CAMS(requested_p2_, false, 0, true, false, 0);
-            next_ticket();
+            if (recovery_attempts_ && ++stable_captures_ == 8) {
+                recovery_attempts_ = 0;
+                log("split: both views recovered with P2 still present");
+            }
+            select_next_view(feet);
+            return;
         }
-        const bool matched = requested_p2_
-            ? N::CAM::IS_CAM_RENDERING(camera_) &&
-              coop::distance_squared(point(N::CAM::GET_FINAL_RENDERED_CAM_COORD()), eye) < 4.0f
-            : N::CAM::IS_GAMEPLAY_CAM_RENDERING() && !N::CAM::IS_CAM_RENDERING(camera_);
-        coop::confirmed.store(matched ? ticket_ : 0);
-        if (now - ticket_since_ > 3500) {
-            log("split: camera or presentation did not acknowledge the requested view");
-            stop(Status::CameraFailed);
+        const auto view = observe_view(requested_p2_);
+        coop::confirmed.store(view.matches(requested_p2_) ? ticket_ : 0);
+        const auto frames = coop::presents.load(std::memory_order_relaxed);
+        if (deadline_.expired(now, frames)) {
+            char reason[180];
+            std::snprintf(reason, sizeof(reason),
+                "%s view unconfirmed after %llu presents (scripted=%d, gameplay=%d, pose errors squared P1=%.2f P2=%.2f)",
+                requested_p2_ ? "P2" : "P1", static_cast<unsigned long long>(deadline_.frames(frames)),
+                int(view.scripted), int(view.gameplay), static_cast<double>(view.gameplay_error),
+                static_cast<double>(view.scripted_error));
+            recover_view(now, reason);
         }
     }
 
@@ -228,29 +241,88 @@ public:
     void reject_device() { status_ = Status::DeviceLost; }
 
 private:
+    struct ViewObservation {
+        bool gameplay{}, scripted{};
+        float gameplay_error{-1.0f}, scripted_error{-1.0f};
+
+        bool matches(bool second) const {
+            if (second) return scripted && scripted_error >= 0.0f && scripted_error < 4.0f;
+            return coop::gameplay_view_matches(gameplay, scripted, gameplay_error, scripted_error);
+        }
+    };
+
+    ViewObservation observe_view(bool second) const {
+        ViewObservation view;
+        view.scripted = N::CAM::IS_CAM_RENDERING(camera_);
+        view.gameplay = !second && N::CAM::IS_GAMEPLAY_CAM_RENDERING();
+        if (second || (!view.gameplay && !view.scripted && have_script_pose_)) {
+            const auto rendered = point(N::CAM::GET_FINAL_RENDERED_CAM_COORD());
+            view.scripted_error = coop::distance_squared(rendered, requested_eye_);
+            if (!second) view.gameplay_error = coop::distance_squared(rendered,
+                point(N::CAM::GET_GAMEPLAY_CAM_COORD()));
+        }
+        return view;
+    }
+
+    void release_script_camera() {
+        N::CAM::RENDER_SCRIPT_CAMS(false, false, 0, true, false, 0);
+        N::CAM::SET_CAM_ACTIVE(camera_, false);
+    }
+
     void restore_view() {
         coop::display.store(false);
         coop::composed.store(false);
         coop::confirmed.store(0);
-        if (requested_p2_) {
-            N::CAM::SET_CAM_ACTIVE(camera_, false);
-            N::CAM::RENDER_SCRIPT_CAMS(false, false, 0, true, false, 0);
-        }
+        if (camera_ > 0 && (requested_p2_ || N::CAM::IS_CAM_RENDERING(camera_))) release_script_camera();
         requested_p2_ = false;
     }
 
-    void begin_views() {
-        next_ticket();
+    void pause_movement() {
+        if (moving_ && present(actor_)) N::TASK::TASK_STAND_STILL(actor_, 250);
+        moving_ = false;
+    }
+
+    void recover_view(std::uint64_t now, const char* reason) {
+        char message[248];
+        std::snprintf(message, sizeof(message), "split: %s; restoring P1 and retrying with P2 retained", reason);
+        log(message);
+        restore_view();
+        pause_movement();
+        status_ = Status::Recovering;
+        retry_at_ = now + (450u << std::min(recovery_attempts_, 3u));
+        recovery_attempts_ = std::min(recovery_attempts_ + 1, 4u);
+    }
+
+    void select_next_view(coop::Point feet) {
+        coop::confirmed.store(0);
+        requested_p2_ = !requested_p2_;
+        if (requested_p2_) {
+            // Hold this exact pose until the renderer acknowledges its ticket.
+            requested_eye_ = orbit_.eye(feet);
+            have_script_pose_ = true;
+            N::CAM::SET_CAM_COORD(camera_, vec(requested_eye_), false);
+            N::CAM::POINT_CAM_AT_COORD(camera_, vec(orbit_.focus(feet)));
+            N::CAM::SET_CAM_ACTIVE(camera_, true);
+            N::CAM::RENDER_SCRIPT_CAMS(true, false, 0, true, false, 0);
+        } else {
+            release_script_camera();
+        }
+        next_ticket(GetTickCount64());
+    }
+
+    void begin_views(std::uint64_t now) {
+        stable_captures_ = 0;
+        next_ticket(now);
         status_ = Status::Preparing;
         coop::composed.store(false);
         coop::session.fetch_add(1);
         coop::display.store(true);
     }
 
-    void next_ticket() {
+    void next_ticket(std::uint64_t now) {
         coop::confirmed.store(0);
         ticket_ = (++generation_ << 1) | std::uint64_t(requested_p2_);
-        ticket_since_ = GetTickCount64();
+        deadline_.begin(now, coop::presents.load(std::memory_order_relaxed));
     }
 
     void walk(PlayerInput input, coop::Point feet, std::uint64_t now) {
@@ -271,10 +343,13 @@ private:
 
     shvi_entity_ref actor_{};
     std::int32_t camera_{};
-    std::uint64_t ticket_{}, generation_{}, ticket_since_{}, last_tick_{}, last_task_{};
-    bool requested_p2_{}, moving_{}, cleanup_pending_{};
+    std::uint64_t ticket_{}, generation_{}, last_tick_{}, last_task_{}, retry_at_{};
+    unsigned recovery_attempts_{}, stable_captures_{};
+    bool requested_p2_{}, moving_{}, cleanup_pending_{}, have_script_pose_{};
     Status status_{Status::Idle}, result_{Status::Idle};
     coop::Orbit orbit_{};
+    coop::Point requested_eye_{};
+    coop::ViewDeadline deadline_{};
 };
 
 void script(void*) {
@@ -341,7 +416,8 @@ extern "C" SHVI_PLUGIN_EXPORT int shvi_plugin_load(const shvi_api* api) {
         "PLAYER_PED_ID", "DOES_ENTITY_EXIST", "GET_ENTITY_COORDS", "GET_ENTITY_FORWARD_VECTOR",
         "GET_ENTITY_HEADING", "IS_GAMEPLAY_CAM_RENDERING", "CREATE_CAMERA", "SET_CAM_ACTIVE",
         "SET_CAM_COORD", "SET_CAM_FOV", "POINT_CAM_AT_COORD", "RENDER_SCRIPT_CAMS", "DESTROY_CAM",
-        "IS_CAM_RENDERING", "GET_FINAL_RENDERED_CAM_COORD", "DELETE_PED", "IS_PED_DEAD_OR_DYING",
+        "IS_CAM_RENDERING", "GET_FINAL_RENDERED_CAM_COORD", "GET_GAMEPLAY_CAM_COORD",
+        "DELETE_PED", "IS_PED_DEAD_OR_DYING",
         "SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", "TASK_GO_TO_COORD_ANY_MEANS", "TASK_STAND_STILL",
     }) {
         if (!api->native_exists(shvi::sdk::EngineHash(name))) {

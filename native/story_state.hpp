@@ -14,6 +14,7 @@ inline std::atomic<std::uint64_t> session{};
 inline std::atomic<bool> display{};
 inline std::atomic<bool> composed{};
 inline std::atomic<std::uint64_t> heartbeat{};
+inline std::atomic<std::uint64_t> presents{};
 
 struct MenuFrame {
     std::uint32_t revision, selected;

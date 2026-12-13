@@ -5,7 +5,7 @@ use crate::controllers::{KEYBOARD, device_label};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Status {
     Waiting, Idle, Adding, Preparing, Split, Removing,
-    NeedStory, DeviceLost, SpawnFailed, CameraFailed, LeftStory, Paused,
+    NeedStory, DeviceLost, SpawnFailed, CameraFailed, LeftStory, Paused, Recovering,
 }
 
 impl Status {
@@ -14,13 +14,13 @@ impl Status {
             1 => Self::Idle, 2 => Self::Adding, 3 => Self::Preparing,
             4 => Self::Split, 5 => Self::Removing, 6 => Self::NeedStory,
             7 => Self::DeviceLost, 8 => Self::SpawnFailed, 9 => Self::CameraFailed,
-            10 => Self::LeftStory, 11 => Self::Paused,
+            10 => Self::LeftStory, 11 => Self::Paused, 12 => Self::Recovering,
             _ => Self::Waiting,
         }
     }
 
     fn busy(self) -> bool {
-        matches!(self, Self::Adding | Self::Preparing | Self::Removing)
+        matches!(self, Self::Adding | Self::Removing)
     }
 
     fn label(self) -> &'static str {
@@ -37,6 +37,7 @@ impl Status {
             Self::CameraFailed => "The game or renderer did not confirm the P2 view.",
             Self::LeftStory => "P2 removed after leaving active gameplay.",
             Self::Paused => "P2 retained · split-screen suspended during pause",
+            Self::Recovering => "P2 retained · restoring both views…",
         }
     }
 }
@@ -96,7 +97,8 @@ impl Menu {
     }
 
     pub(crate) fn has_p2(self) -> bool {
-        matches!(self.status, Status::Preparing | Status::Split | Status::Removing | Status::Paused)
+        matches!(self.status, Status::Preparing | Status::Split | Status::Removing |
+            Status::Paused | Status::Recovering)
     }
 
     fn awaiting_reply(self) -> bool { self.command != self.token }
@@ -193,5 +195,17 @@ mod tests {
         assert!(menu.has_p2());
         menu.observe((menu.command, 1));
         assert!(!menu.has_p2());
+    }
+
+    #[test]
+    fn recovering_split_still_offers_removal() {
+        let mut menu = Menu::new([1, KEYBOARD, 0, 0]);
+        menu.command = 3;
+        menu.observe((3, 12));
+        assert!(menu.has_p2());
+        menu.row = 2;
+        assert_eq!(menu.entries()[2], "Remove player 2");
+        menu.activate();
+        assert_eq!(menu.command, 4);
     }
 }

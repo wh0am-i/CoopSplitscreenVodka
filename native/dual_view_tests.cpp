@@ -17,5 +17,18 @@ int main() {
     if (gate.ready(4) || !gate.ready(4)) return 4;
     gate.captured();
     if (gate.ready(4) || gate.ready(5) || gate.ready(0) || gate.ready(5) || !gate.ready(5)) return 5;
+
+    coop::ViewDeadline deadline;
+    deadline.begin(100, 10);
+    // A multi-second render hitch has not yet used the camera's frame budget.
+    if (deadline.expired(2690, 13) || deadline.expired(1000, 50)) return 6;
+    if (!deadline.expired(1150, 34) || !deadline.expired(4600, 10)) return 7;
+    deadline.begin(4600, 100);
+    if (deadline.expired(4601, 101)) return 8;
+
+    if (!coop::gameplay_view_matches(true, false, -1, -1) ||
+        !coop::gameplay_view_matches(false, false, 0.25f, 9.0f) ||
+        coop::gameplay_view_matches(false, false, 0.25f, 0.5f) ||
+        coop::gameplay_view_matches(false, true, 0.25f, 9.0f)) return 9;
     return 0;
 }
