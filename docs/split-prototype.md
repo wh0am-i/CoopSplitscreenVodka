@@ -18,6 +18,8 @@ Quando o script observa uma pausa, suspende a composição, devolve a câmera ao
 
 A posição da câmera do P2 fica fixa durante cada captura. Quando uma vista deixa de ser confirmada, o módulo devolve temporariamente a câmera ao P1, mantém a entidade do P2 e tenta compor as duas vistas novamente. O menu continua oferecendo a remoção do P2 durante essa recuperação.
 
+If the viewport hooks cannot be installed, the menu reports single-view mode. P2 can still be added, controlled, and removed.
+
 ## Save e combate do P2
 
 O launcher enumera os contêineres de história `SARC` do VODKA em modo de leitura. O perfil é associado explicitamente ao slot selecionado e acompanha as versões confirmadas desse contêiner. O módulo grava seus arquivos complementares em uma pasta própria nos dados do título, fora dos contêineres do jogo. Cada versão tem seu próprio perfil para que carregar uma versão anterior recupere o progresso correspondente.
@@ -30,13 +32,15 @@ O compositor mantém duas cópias da resolução de apresentação. Em um format
 
 ## Build
 
-Compile o launcher e a DLL Rust como no README. Compile o ScriptHook VI no commit acima com `SHVI_BUILD_SCRIPT_RUNTIMES=OFF` e `SHVI_BUILD_DOTNET=OFF`, usando o alvo `shvi_core`. A infraestrutura adicional vem dos componentes fixados pelo próprio ScriptHook. Em Windows x64, configure o módulo com o mesmo SDK.
+Build the launcher and Rust DLL as described in the README. Apply `patches/minhook-avx-resume.patch` to the MinHook revision pinned by ScriptHook VI. The patch limits decoding to instructions copied into the trampoline, so the jump back can resume at an AVX instruction. Configure ScriptHook VI with `-DFETCHCONTENT_SOURCE_DIR_MINHOOK=<minhook-checkout>`, `SHVI_BUILD_SCRIPT_RUNTIMES=OFF`, and `SHVI_BUILD_DOTNET=OFF`, then build the `shvi_core` target. Use the same SDK to build the Windows x64 plugin. [Pinned MinHook revision](https://github.com/TsudaKageyu/minhook/tree/c3fcafdc10146beb5919319d0683e44e3c30d537)
 
 ```powershell
 cmake -S native -B native-build -A x64 -DSHVI_SDK="<checkout-do-scripthook-vi>/sdk/include"
 cmake --build native-build --config Release
 ctest --test-dir native-build -C Release --output-on-failure
 ```
+
+To include the AVX trampoline regression test, configure the plugin with `-DCOOP_MINHOOK_SOURCE=<minhook-checkout>`.
 
 Prepare o diretório de mods do protótipo usado pelo launcher padrão.
 

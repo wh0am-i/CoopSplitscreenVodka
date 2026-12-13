@@ -1,0 +1,30 @@
+diff --git a/src/trampoline.c b/src/trampoline.c
+--- a/src/trampoline.c
++++ b/src/trampoline.c
+@@ -120,7 +120,7 @@
+     do
+     {
+-        HDE       hs;
+-        UINT      copySize;
++        HDE       hs = {0};
++        UINT      copySize = 0;
+         LPVOID    pCopySrc;
+         ULONG_PTR pOldInst = (ULONG_PTR)ct->pTarget     + oldPos;
+         ULONG_PTR pNewInst = (ULONG_PTR)ct->pTrampoline + newPos;
+@@ -128,7 +128,12 @@
+-        copySize = HDE_DISASM((LPVOID)pOldInst, &hs);
+-        if (hs.flags & F_ERROR)
+-            return FALSE;
+-
++        // The jump back does not relocate the next original instruction.
++        // HDE need only decode instructions the trampoline will copy.
++        if (oldPos < sizeof(JMP_REL))
++        {
++            copySize = HDE_DISASM((LPVOID)pOldInst, &hs);
++            if (hs.flags & F_ERROR)
++                return FALSE;
++        }
++
+         pCopySrc = (LPVOID)pOldInst;
+         if (oldPos >= sizeof(JMP_REL))
+         {

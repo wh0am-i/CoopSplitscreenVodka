@@ -33,7 +33,7 @@ using ToggleMenu = void (*)();
 
 enum class Status : std::uint16_t {
     Idle = 1, Adding, Preparing, Split, Removing, NeedStory,
-    DeviceLost, SpawnFailed, CameraFailed, LeftStory, Paused, Recovering, ProfileFailed,
+    DeviceLost, SpawnFailed, CameraFailed, LeftStory, Paused, Recovering, ProfileFailed, ViewUnavailable,
 };
 
 constexpr auto kBuild = 1794606036u;
@@ -43,7 +43,7 @@ ToggleMenu toggle_menu{};
 std::atomic<bool> event_key_held{};
 std::atomic<std::uint64_t> last_menu_press{};
 const std::uint8_t* game_image{};
-bool viewport_ready{};
+std::atomic<bool> viewport_ready{};
 
 coop::Point point(Vec3 v) { return {v.x, v.y, v.z}; }
 Vec3 vec(coop::Point p) { return {p.x, p.y, p.z}; }
@@ -97,7 +97,6 @@ public:
     }
 
     void start(std::uint16_t slot, std::uint16_t appearance) {
-        if (!viewport_ready) { status_ = Status::CameraFailed; return; }
         const auto p1 = N::PLAYER::PLAYER_PED_ID();
         if (scene() != Scene::Gameplay || !present(p1) || !N::CAM::IS_GAMEPLAY_CAM_RENDERING()) {
             log("split: enter free-roam gameplay before adding P2");
@@ -137,8 +136,13 @@ public:
         recovery_attempts_ = 0;
         action_until_ = 0;
         jump_held_ = vehicle_held_ = false;
-        begin_views(last_tick_);
-        log("split: P2 orbit camera ready");
+        if (viewport_ready.load()) {
+            begin_views(last_tick_);
+            log("split: P2 orbit camera ready");
+        } else {
+            status_ = Status::ViewUnavailable;
+            log("split: P2 active in single view because viewport integration is unavailable");
+        }
     }
 
     void stop(Status result) {
@@ -206,6 +210,10 @@ public:
         profile_.update(actor_, feet, orbit_, can_fire && aiming, can_fire && input.right_trigger > 30,
             (input.buttons & cycle_weapon) != 0, now);
 
+        if (!viewport_ready.load()) {
+            status_ = Status::ViewUnavailable;
+            return;
+        }
         if (!N::CAM::IS_GAMEPLAY_CAM_RENDERING()) {
             if (coop::display.load()) recover_view(now, "gameplay viewport temporarily unavailable");
             return;
@@ -460,7 +468,8 @@ extern "C" SHVI_PLUGIN_EXPORT int shvi_plugin_load(const shvi_api* api) {
     if (api->keyboard_register(on_key, nullptr) != SHVI_OK) {
         log("split: using present-time F8 input");
     }
-    viewport_ready = coop::InstallViewport(game_image, image_size);
-    log(viewport_ready ? "split: gameplay viewport hooks installed" : "split: gameplay viewport unsupported");
+    const bool installed = coop::InstallViewport(game_image, image_size);
+    viewport_ready.store(installed);
+    log(installed ? "split: gameplay viewport hooks installed" : "split: gameplay viewport unsupported");
     return SHVI_OK;
 }

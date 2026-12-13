@@ -24,3 +24,13 @@ target_compile_definitions(horizontal_gpu_test PRIVATE COOP_GPU_TEST WIN32_LEAN_
 target_include_directories(horizontal_gpu_test PRIVATE "${SHVI_SDK}")
 target_link_libraries(horizontal_gpu_test PRIVATE d3d12 dxgi d3dcompiler gdi32 user32)
 add_test(NAME horizontal_gpu COMMAND horizontal_gpu_test)
+
+set(COOP_MINHOOK_SOURCE "" CACHE PATH "MinHook source for the AVX trampoline regression")
+if(COOP_MINHOOK_SOURCE)
+    enable_language(C)
+    add_subdirectory("${COOP_MINHOOK_SOURCE}" minhook)
+    add_executable(minhook_resume_test minhook_resume_test.cpp)
+    target_compile_features(minhook_resume_test PRIVATE cxx_std_20)
+    target_link_libraries(minhook_resume_test PRIVATE minhook)
+    add_test(NAME minhook_avx_resume COMMAND minhook_resume_test)
+endif()
