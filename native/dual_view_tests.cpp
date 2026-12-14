@@ -28,10 +28,21 @@ int main() {
     if (deadline.expired(4601, 101)) return 8;
 
     const auto pose = coop::orbit_pose(orbit, p2);
-    if (coop::distance_squared(pose.eye, orbit.eye(p2)) > 0.001f ||
-        coop::distance_squared(pose.eye + pose.forward * 4.6f, orbit.focus(p2)) > 0.001f) return 9;
+    if (coop::distance_squared(pose.eye, orbit.eye(p2) + pose.right * 0.32f) > 0.001f ||
+        coop::distance_squared(pose.eye + pose.forward * coop::Orbit::radius, p2 + pose.right * 0.32f) > 0.001f) return 9;
     const auto aimed = coop::orbit_pose(orbit, p2, true);
-    if (coop::distance_squared(aimed.eye, pose.eye) < 0.5f ||
+    if (coop::distance_squared(aimed.eye, pose.eye) < 0.2f ||
         coop::distance_squared(aimed.forward, pose.forward) > 0.001f) return 10;
+    const auto tall = coop::shoulder_focus(p2, p2 + coop::Point{0, 0, 1.75f});
+    const auto short_ped = coop::shoulder_focus(p2, p2 + coop::Point{0, 0, 1.50f});
+    const auto fallback = coop::shoulder_focus(p2, {});
+    if (std::abs((tall.z - short_ped.z) - 0.25f) > 0.001f ||
+        std::abs((fallback.z - p2.z) - 0.65f) > 0.001f) return 11;
+    using coop::RenderView;
+    if (coop::history_cut(RenderView::Story, RenderView::P1) ||
+        !coop::history_cut(RenderView::P1, RenderView::P2) ||
+        coop::history_cut(RenderView::P2, RenderView::P2) ||
+        !coop::history_cut(RenderView::P2, RenderView::P1) ||
+        !coop::history_cut(RenderView::P2, RenderView::Story)) return 12;
     return 0;
 }

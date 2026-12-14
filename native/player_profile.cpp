@@ -106,25 +106,37 @@ void PlayerProfile::apply(shvi_entity_ref actor, shvi_entity_ref protagonist) {
     applied_ = true;
 }
 
-void PlayerProfile::update(shvi_entity_ref actor, Point feet, const Orbit& orbit,
-                           bool aim, bool fire, bool switch_weapon, std::uint64_t now) {
+unsigned PlayerProfile::choose_weapon(shvi_entity_ref actor, bool wheel, float horizontal, bool quick_switch) {
+    const auto select = [&](unsigned slot) {
+        if (!equipped_[slot] || slot == state_.selected) return;
+        state_.selected = slot;
+        equip(actor, slot);
+    };
+    if (wheel) {
+        if (!wheel_open_) wheel_selection_ = state_.selected;
+        if (std::abs(horizontal) > 0.23f) {
+            const unsigned desired = horizontal > 0;
+            if (equipped_[desired]) wheel_selection_ = desired;
+        }
+    } else if (wheel_open_) {
+        select(wheel_selection_);
+    } else if (quick_switch && !switch_held_) {
+        select(1 - state_.selected);
+    }
+    switch_held_ = quick_switch;
+    wheel_open_ = wheel;
+    return wheel ? 8u | (wheel_selection_ << 2) | unsigned(equipped_[0]) | (unsigned(equipped_[1]) << 1) : 0u;
+}
+
+void PlayerProfile::update(shvi_entity_ref actor, Point origin, const ViewPose& view, bool fire, std::uint64_t now) {
     if (now >= next_save_) {
         next_save_ = now + 1800;
         save(actor, false);
     }
-    if (switch_weapon && !switch_held_) {
-        const unsigned alternate = 1 - state_.selected;
-        if (equipped_[alternate]) {
-            state_.selected = alternate;
-            equip(actor, alternate);
-        }
-    }
-    switch_held_ = switch_weapon;
     if (!fire || !equipped_[state_.selected] || !state_.ammo[state_.selected] || now - last_shot_ < 250) return;
 
-    const auto view = orbit_pose(orbit, feet, aim);
-    const auto muzzle = view.eye + view.forward * 5.3f;
-    N::MISC::SHOOT_SINGLE_BULLET_BETWEEN_COORDS(vec(muzzle), vec(muzzle + view.forward * 90.0f),
+    const auto muzzle = origin + Point{0, 0, 0.65f} + view.forward * 0.9f + view.right * 0.35f;
+    N::MISC::SHOOT_SINGLE_BULLET_BETWEEN_COORDS(vec(muzzle), vec(view.eye + view.forward * 95.0f),
         22, true, arsenal[state_.selected], actor, false, -1.0f, false);
     --state_.ammo[state_.selected];
     last_shot_ = now;

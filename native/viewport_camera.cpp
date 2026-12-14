@@ -38,6 +38,7 @@ struct alignas(16) Frustum { Lane right, up, backward, origin; };
 static_assert(sizeof(EnginePose) == 0x40 && sizeof(CameraInput) == 0xb0);
 
 const std::uint8_t* game{};
+std::size_t game_size{};
 void (*build_frame)(){};
 void (*prepare_scene)(const EnginePose*, float, float, const Lane*){};
 void (*build_frustum)(void*, const Frustum*, const Lane*, const Lane*, const Lane*, const Lane*){};
@@ -48,6 +49,9 @@ struct Frame { Request request; bool scene, frustum, applied; };
 SRWLOCK request_lock = SRWLOCK_INIT;
 Request request{};
 thread_local Frame* drawing = nullptr;
+std::atomic<RenderView> rendered_view{RenderView::Story}, upscaled_view{RenderView::Story};
+using Dispatch = std::uint32_t (WINAPI*)(void**, const std::uint8_t*);
+Dispatch dispatch_upscaler{};
 
 bool from(const void* address, std::size_t call) { return address == game + call + 5; }
 
@@ -75,6 +79,7 @@ void build() {
     ReleaseSRWLockShared(&request_lock);
     auto* previous = drawing;
     drawing = frame.request.ticket ? &frame : nullptr;
+    if (!drawing) rendered_view.store(RenderView::Story);
     build_frame();
     drawing = previous;
     if (!frame.request.ticket) return;
@@ -125,12 +130,18 @@ void frustum(void* output, const Frustum* input, const Lane* horizontal,
 }
 
 void apply(void* owner, const CameraInput* input) {
-    if (!drawing || !owner || !input || !from(_ReturnAddress(), apply_call) ||
+    if (!owner || !input || !from(_ReturnAddress(), apply_call) ||
         owner != *reinterpret_cast<void* const*>(game + viewport_owner)) {
         apply_view(owner, input);
         return;
     }
+    if (!drawing) {
+        rendered_view.store(RenderView::Story);
+        apply_view(owner, input);
+        return;
+    }
     drawing->applied = true;
+    rendered_view.store(drawing->request.ticket & 1 ? RenderView::P2 : RenderView::P1);
     if (!(drawing->request.ticket & 1)) {
         apply_view(owner, input);
         return;
@@ -138,6 +149,24 @@ void apply(void* owner, const CameraInput* input) {
     auto copy = *input;
     pose_into(copy.pose, drawing->request.pose);
     apply_view(owner, &copy);
+}
+
+std::uint32_t WINAPI dispatch(void** context, const std::uint8_t* description) {
+    // VODKA 0.7's Scarlett FidelityFX upscale dispatch. All three
+    // backends consume the reset flag from the same descriptor.
+    constexpr std::uint64_t upscale = 0x00010001;
+    constexpr std::size_t reset = 0x198;
+    std::uint64_t kind{};
+    if (description) std::memcpy(&kind, description, sizeof(kind));
+    if (kind != upscale || !context) return dispatch_upscaler(context, description);
+    const auto view = rendered_view.load();
+    if (!history_cut(upscaled_view.exchange(view), view) || description[reset]) {
+        return dispatch_upscaler(context, description);
+    }
+    alignas(8) std::uint8_t copy[0x1b0];
+    std::memcpy(copy, description, sizeof(copy));
+    copy[reset] = 1;
+    return dispatch_upscaler(context, copy);
 }
 
 bool validated(const std::uint8_t* image, std::size_t size) {
@@ -165,6 +194,7 @@ bool InstallViewport(const std::uint8_t* image, std::size_t size) {
     if (!SHVI_API_HAS(api, game_hook) || !SHVI_API_HAS(api, game_unhook) ||
         !validated(image, size)) return false;
     game = image;
+    game_size = size;
     struct Hook { std::size_t offset; void* detour; void** original; };
     const Hook hooks[]{
         {prepare_scene_rva, reinterpret_cast<void*>(prepare), reinterpret_cast<void**>(&prepare_scene)},
@@ -182,6 +212,32 @@ bool InstallViewport(const std::uint8_t* image, std::size_t size) {
         ++installed;
     }
     return true;
+}
+
+bool InstallTemporalReset() {
+    // VODKA maps the title with a redirected PE import directory. Use
+    // only the verified ffxDispatch slot and lookup on this exact build.
+    constexpr std::size_t slot = 0x6793fd8, lookup = 0x6792b60, symbol = 0x67973c4;
+    constexpr char name[] = "ffxDispatch";
+    const auto* api = shvi::api();
+    auto install = [&]() {
+        if (!game || game_size < symbol + 2 + sizeof(name) ||
+            *reinterpret_cast<const std::uint64_t*>(game + lookup) != symbol ||
+            std::memcmp(game + symbol + 2, name, sizeof(name)) != 0) return false;
+        auto* target = *reinterpret_cast<void* const*>(game + slot);
+        MEMORY_BASIC_INFORMATION region{};
+        if (!target || !VirtualQuery(target, &region, sizeof(region)) ||
+            region.AllocationBase != GetModuleHandleW(nullptr) || region.Type != MEM_IMAGE ||
+            !(region.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))) {
+            return false;
+        }
+        return api->game_hook(SHVI_THIS_MODULE, target, reinterpret_cast<void*>(dispatch),
+            reinterpret_cast<void**>(&dispatch_upscaler)) == SHVI_OK;
+    };
+    const bool installed = install();
+    api->log(installed ? "split: upscaler history resets on camera changes"
+                       : "split: upscaler dispatch integration unavailable");
+    return installed;
 }
 
 void RequestViewport(std::uint64_t ticket, const ViewPose& pose) {

@@ -20,6 +20,10 @@ A posição da câmera do P2 fica fixa durante cada captura. Quando uma vista de
 
 If the viewport hooks cannot be installed, the menu reports single-view mode. P2 can still be added, controlled, and removed.
 
+In split screen, the upper view restores the native radar and its blips from P1's full frame. The lower view uses a local radar with a marker for P1. While P1 holds the native weapon wheel, the upper view shows the full frame and the lower view retains its last clean frame. P2 holds Tab on keyboard or the left bumper on a controller to open a separate wheel, selects a slot with the mouse or right stick, and releases the button to equip it.
+
+On supported VODKA upscalers, the mod requests a temporal history reset when rendering switches to or from P2. Both views still share one render timeline. The reset does not isolate the engine's exposure, lighting, or streaming state.
+
 ## Save e combate do P2
 
 O launcher enumera os contêineres de história `SARC` do VODKA em modo de leitura. O perfil é associado explicitamente ao slot selecionado e acompanha as versões confirmadas desse contêiner. O módulo grava seus arquivos complementares em uma pasta própria nos dados do título, fora dos contêineres do jogo. Cada versão tem seu próprio perfil para que carregar uma versão anterior recupere o progresso correspondente.

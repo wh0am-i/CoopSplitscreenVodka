@@ -21,7 +21,7 @@ using Microsoft::WRL::ComPtr;
 constexpr char shader[] = R"(
 Texture2D<float4> Scene : register(t0);
 SamplerState SceneSampler : register(s0);
-cbuffer Crop : register(b0) { float VerticalScale; uint Reticle; };
+cbuffer Layout : register(b0) { float4 Source; float2 ViewSize; uint Effects; uint Data; };
 struct Raster { float4 position : SV_Position; float2 uv : TEXCOORD0; };
 Raster vs(uint id : SV_VertexID) {
     Raster p;
@@ -30,12 +30,44 @@ Raster vs(uint id : SV_VertexID) {
     return p;
 }
 float4 ps(Raster p) : SV_Target {
+    const float3 mint = float3(0.4, 1, 0.86);
+    const float3 purple = float3(0.77, 0.53, 1);
     const float2 center = abs(p.uv - 0.5);
-    if (Reticle && ((center.x < 0.005 && center.y < 0.020 && center.y > 0.008) ||
+    if ((Effects & 1) && ((center.x < 0.005 && center.y < 0.020 && center.y > 0.008) ||
                     (center.y < 0.006 && center.x < 0.012 && center.x > 0.004))) {
-        return float4(0.4, 1, 0.86, 1);
+        return float4(mint, 1);
     }
-    return Scene.Sample(SceneSampler, float2(p.uv.x, 0.5 + (p.uv.y - 0.5) * VerticalScale));
+    if (Effects & 2) {
+        const float2 wheel = (p.uv - 0.5) * ViewSize / max(1.0, ViewSize.y * 0.38);
+        const float radius = length(wheel);
+        if (radius < 1 && radius > 0.25) {
+            const uint side = wheel.x > 0 ? 1 : 0;
+            const bool owned = (Data & (1u << side)) != 0;
+            const bool selected = owned && (Data & 4u) == (side << 2);
+            const float3 color = side == 0 ? mint : purple;
+            const float2 icon = abs(wheel - float2(side == 0 ? -0.62 : 0.62, -0.03));
+            const bool barrel = icon.x < (side == 0 ? 0.12 : 0.19) && icon.y < 0.028;
+            const bool grip = icon.x < 0.035 && abs(wheel.y - 0.038) < 0.055;
+            if ((barrel || grip) && owned) return float4(color, 1);
+            const bool edge = radius < 0.28 || radius > 0.965 || abs(wheel.x) < 0.02;
+            return float4(color * (owned ? (selected ? (edge ? 0.95 : 0.38) : 0.15) : 0.045), 1);
+        }
+    }
+    if (Effects & 4) {
+        const float radius = max(1.0, ViewSize.y * 0.135);
+        const float2 radar = (p.uv - float2(0, 1)) * ViewSize / radius - float2(1.24, -1.22);
+        const float range = length(radar);
+        if (range < 1) {
+            const float2 partner = (float2(Data & 255, (Data >> 8) & 255) - 128) / 128;
+            if ((Data & 0x10000) && length(radar - partner) < 0.09) return float4(purple, 1);
+            if (range < 0.07 || (abs(radar.x) < 0.045 && radar.y < -0.82)) return float4(mint, 1);
+            if (range > 0.94 || (range > 0.48 && range < 0.51)) return float4(mint * 0.46, 1);
+            return float4(0.026, 0.044, 0.062, 1);
+        }
+    }
+    const float2 uv = Source.xy + p.uv * Source.zw;
+    if ((Effects & 8) && (uv.x < 0 || uv.x > 1)) return float4(0.02, 0.018, 0.03, 1);
+    return Scene.Sample(SceneSampler, uv);
 }
 )";
 
@@ -64,7 +96,15 @@ struct View {
     ComPtr<ID3D12Resource> texture;
     bool initialized{};
     bool fresh{};
+    bool wheel{};
 };
+
+struct Layout {
+    float u{}, v{}, du{1}, dv{1};
+    float width{}, height{};
+    unsigned effects{}, data{};
+};
+static_assert(sizeof(Layout) == 8 * sizeof(UINT));
 
 class Compositor {
 public:
@@ -83,7 +123,7 @@ public:
         params[0].DescriptorTable = {1, &range};
         params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
         params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-        params[1].Constants = {0, 0, 2};
+        params[1].Constants = {0, 0, sizeof(Layout) / sizeof(UINT)};
         params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
         D3D12_STATIC_SAMPLER_DESC sampler{};
         sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
@@ -131,16 +171,30 @@ public:
 
     void clear() { for (auto& view : views_) view.fresh = false; }
 
-    bool capture(ID3D12GraphicsCommandList& list, ID3D12Resource* back, unsigned side) {
+    bool capture(ID3D12GraphicsCommandList& list, ID3D12Resource* back, unsigned side, bool wheel = false) {
         auto& view = views_[side];
         if (!view.texture && !create_texture(view.texture, dimensions_, side)) return false;
         if (view.initialized) transition(list, view.texture.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
             D3D12_RESOURCE_STATE_COPY_DEST);
         transition(list, back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        list.CopyResource(view.texture.Get(), back);
+        if (side == 0) {
+            list.CopyResource(view.texture.Get(), back);
+        } else {
+            // P2 samples only the center band. Copy one extra row on
+            // each side for bilinear filtering at the crop boundary.
+            const auto height = dimensions_.Height;
+            const auto slice = horizontal(height, side);
+            const auto start = (height - slice.height) / 2;
+            const D3D12_BOX crop{0, start ? start - 1 : 0, 0, static_cast<UINT>(dimensions_.Width),
+                std::min(height, start + slice.height + 2), 1};
+            D3D12_TEXTURE_COPY_LOCATION destination{view.texture.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+            D3D12_TEXTURE_COPY_LOCATION source{back, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+            list.CopyTextureRegion(&destination, 0, crop.top, 0, &source, &crop);
+        }
         transition(list, back, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
         transition(list, view.texture.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         view.fresh = view.initialized = true;
+        view.wheel = wheel;
         return true;
     }
 
@@ -149,10 +203,29 @@ public:
         const auto w = static_cast<UINT>(dimensions_.Width);
         const auto h = dimensions_.Height;
         bind(list);
+        const auto wheel = p2_weapon_wheel.load();
         for (unsigned side = 0; side < 2; ++side) {
             const auto slice = horizontal(h, side);
+            const float scale = float(slice.height) / float(h);
+            Layout layout{0, (1 - scale) * 0.5f, 1, scale};
+            if (side == 0 && views_[0].wheel) {
+                layout = {(1 - 1 / scale) * 0.5f, 0, 1 / scale, 1, 0, 0, 8};
+            } else if (side == 1) {
+                layout.effects = wheel ? 2u : 4u | (p2_aiming.load() ? 1u : 0u);
+                layout.data = wheel ? wheel : p2_radar.load();
+            }
             draw(list, side, {0, LONG(slice.top), LONG(w), LONG(slice.top + slice.height)},
-                 float(slice.height) / float(h), side == 1 && p2_aiming.load());
+                 layout);
+        }
+        if (!views_[0].wheel) {
+            // Restore the native lower-left radar and its blips from P1's
+            // uncropped frame. Leave P2's HUD to the independent overlay.
+            const LONG margin = std::max(1L, LONG(h * 0.013f));
+            const LONG bottom = LONG(horizontal(h, 0).height) - margin;
+            const LONG width = std::max(1L, LONG(w * 0.155f));
+            const LONG height = std::max(1L, LONG(h * 0.18f));
+            if (bottom > height) draw(list, 0, {margin, bottom - height, margin + width, bottom},
+                {0, 0.72f, 0.225f, 0.28f});
         }
         return true;
     }
@@ -168,7 +241,7 @@ public:
         const LONG margin = LONG(h * 0.025f);
         bind(list);
         draw(list, 2, {margin, margin, margin + std::max(1L, LONG(menu_width * scale)),
-            margin + std::max(1L, LONG(menu_height * scale))}, 1.0f);
+            margin + std::max(1L, LONG(menu_height * scale))});
         return true;
     }
 
@@ -250,7 +323,7 @@ private:
         list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     }
 
-    void draw(ID3D12GraphicsCommandList& list, unsigned slot, D3D12_RECT area, float crop, bool reticle = false) {
+    void draw(ID3D12GraphicsCommandList& list, unsigned slot, D3D12_RECT area, Layout layout = {}) {
         const D3D12_VIEWPORT viewport{float(area.left), float(area.top), float(area.right - area.left),
             float(area.bottom - area.top), 0.0f, 1.0f};
         auto resource = heap_->GetGPUDescriptorHandleForHeapStart();
@@ -258,8 +331,9 @@ private:
         list.RSSetViewports(1, &viewport);
         list.RSSetScissorRects(1, &area);
         list.SetGraphicsRootDescriptorTable(0, resource);
-        list.SetGraphicsRoot32BitConstants(1, 1, &crop, 0);
-        list.SetGraphicsRoot32BitConstant(1, reticle ? 1u : 0u, 1);
+        layout.width = viewport.Width;
+        layout.height = viewport.Height;
+        list.SetGraphicsRoot32BitConstants(1, sizeof(layout) / sizeof(UINT), &layout, 0);
         list.DrawInstanced(3, 1, 0, 0);
     }
 
@@ -327,8 +401,9 @@ void Present(const shvi_present_info* info, void*) {
     if (want_split) {
         active = true;
         const auto ticket = confirmed.load();
-        if (gate.ready(ticket) && confirmed.load() == ticket &&
-            compositor.capture(list, back.Get(), static_cast<unsigned>(ticket & 1))) {
+        const bool wheel = p1_weapon_wheel.load();
+        if (gate.ready(ticket) && confirmed.load() == ticket && (!(ticket & 1) || !wheel) &&
+            compositor.capture(list, back.Get(), static_cast<unsigned>(ticket & 1), wheel)) {
             gate.captured();
             captured.store(ticket);
         }
@@ -387,14 +462,18 @@ int main() {
     list->OMSetRenderTargets(1, &handle, FALSE, nullptr);
     coop::Compositor split;
     if (!split.initialize(device.Get(), target)) return 4;
-    constexpr float red[]{1, 0, 0, 1}, blue[]{0, 0, 1, 1};
+    constexpr float red[]{1, 0, 0, 1}, blue[]{0, 0, 1, 1}, green[]{0, 1, 0, 1};
     coop::MenuFrame menu{2, 1, {}};
     if (!split.draw_menu(*list.Get(), menu, 0)) return 15;
     list->ClearRenderTargetView(handle, red, 0, nullptr);
+    const D3D12_RECT radar{0, 18, 8, 25};
+    list->ClearRenderTargetView(handle, green, 1, &radar);
     if (!split.capture(*list.Get(), back.Get(), 0)) return 16;
     if (split.compose(*list.Get())) return 5;
     list->ClearRenderTargetView(handle, blue, 0, nullptr);
+    list->ClearRenderTargetView(handle, green, 1, &radar);
     if (!split.capture(*list.Get(), back.Get(), 1)) return 17;
+    coop::p2_weapon_wheel.store(11);
     if (!split.compose(*list.Get())) return 6;
     if (!split.draw_menu(*list.Get(), menu, 0)) return 18;
 
@@ -443,10 +522,15 @@ int main() {
     const auto* top = pixel(16, 11);
     const auto* bottom = pixel(16, 12);
     const auto* box = pixel(6, 5);
+    const auto* restored_radar = pixel(3, 10);
+    const auto* p2_edge = pixel(0, 23);
+    const auto* wheel = pixel(13, 17);
     const bool separate = top[0] > 240 && top[2] < 15 && bottom[0] < 15 && bottom[2] > 240;
     const bool menu_composited = box[0] == 12 && box[1] == 8 && box[2] == 25;
+    const bool radar_isolated = restored_radar[1] > 240 && restored_radar[2] < 15 && p2_edge[2] > 240;
+    const bool wheel_composited = wheel[1] > 50 && wheel[2] < 180;
     const D3D12_RANGE unchanged{0, 0};
     readback->Unmap(0, &unchanged);
-    return separate && menu_composited ? 0 : 14;
+    return separate && menu_composited && radar_isolated && wheel_composited ? 0 : 14;
 }
 #endif

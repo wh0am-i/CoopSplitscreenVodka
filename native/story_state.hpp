@@ -14,6 +14,11 @@ inline std::atomic<std::uint64_t> session{};
 inline std::atomic<bool> display{};
 inline std::atomic<bool> composed{};
 inline std::atomic<bool> p2_aiming{};
+inline std::atomic<bool> p1_weapon_wheel{};
+// Bits 0–1 hold owned slots, bit 2 selects the right slot and bit 3 opens the wheel.
+inline std::atomic<unsigned> p2_weapon_wheel{};
+// Normalized relative P1 position in the P2 camera's horizontal plane.
+inline std::atomic<std::uint32_t> p2_radar{};
 inline std::atomic<std::uint64_t> heartbeat{};
 inline std::atomic<std::uint64_t> presents{};
 inline std::atomic<unsigned> viewport_passes{};

@@ -129,14 +129,17 @@ public:
         profile_.apply(actor_, p1);
         if (scene() != Scene::Gameplay) { stop(Status::LeftStory); return; }
         orbit_ = {};
-        orbit_.yaw = heading;
+        orbit_.yaw = std::atan2(-forward.x, forward.y);
         last_tick_ = GetTickCount64();
         last_task_ = 0;
         retry_at_ = 0;
         recovery_attempts_ = 0;
         action_until_ = 0;
+        p1_wheel_until_ = 0;
         jump_held_ = vehicle_held_ = false;
         if (viewport_ready.load()) {
+            static const bool temporal = coop::InstallTemporalReset();
+            (void)temporal;
             begin_views(last_tick_);
             log("split: P2 orbit camera ready");
         } else {
@@ -181,7 +184,8 @@ public:
             }
             return;
         }
-        if (current_scene != Scene::Gameplay || !present(N::PLAYER::PLAYER_PED_ID()) ||
+        const auto protagonist = N::PLAYER::PLAYER_PED_ID();
+        if (current_scene != Scene::Gameplay || !present(protagonist) ||
             !present(actor_) || N::PED::IS_PED_DEAD_OR_DYING(actor_, false)) {
             stop(Status::LeftStory);
             return;
@@ -191,24 +195,36 @@ public:
         const auto dt = std::min(0.1f, static_cast<float>(now - last_tick_) * 0.001f);
         last_tick_ = now;
         InputFrame frame{};
-        if (read_inputs(&frame, sizeof(frame)) == 0 || !frame.focused || !frame.players[1].connected) {
+        if (read_inputs(&frame, sizeof(frame)) == 0 || !frame.focused) {
             frame = {};
         }
+        if (frame.players[0].buttons & 0x0100) p1_wheel_until_ = now + 300;
+        const bool p1_wheel = now < p1_wheel_until_;
+        coop::p1_weapon_wheel.store(p1_wheel);
         const auto& input = frame.players[1];
         const auto feet = point(N::ENTITY::GET_ENTITY_COORDS(actor_, true));
         if (!finite(feet)) {
             if (status_ != Status::Recovering) recover_view(now, "P2 position unavailable");
             return;
         }
-        orbit_.look(coop::stick(input.right_x), coop::stick(input.right_y), dt);
+        const auto horizontal = coop::stick(input.right_x);
+        const bool keyboard = input.slot == 5;
         const bool seated = N::PED::IS_PED_IN_ANY_VEHICLE(actor_, false, false, false);
-        const bool aiming = !seated && input.left_trigger > 30;
+        const bool p2_wheel = !seated && (input.buttons & (keyboard ? 0x0020 : 0x0100));
+        if (!input.connected) profile_.cancel_wheel();
+        const bool wheel_was_open = coop::p2_weapon_wheel.load() != 0;
+        coop::p2_weapon_wheel.store(profile_.choose_weapon(actor_, p2_wheel, horizontal,
+            keyboard && (input.buttons & 0x8000)));
+        if (!p2_wheel && !wheel_was_open) orbit_.look(horizontal, coop::stick(input.right_y), dt);
+        const bool aiming = !seated && !p2_wheel && input.left_trigger > 30;
         coop::p2_aiming.store(aiming);
-        if (!action(input, feet, seated, now)) walk(input, feet, now);
-        const auto cycle_weapon = (input.slot == 5) ? 0x8000 : 0x0100;
-        const bool can_fire = !seated && now >= action_until_;
-        profile_.update(actor_, feet, orbit_, can_fire && aiming, can_fire && input.right_trigger > 30,
-            (input.buttons & cycle_weapon) != 0, now);
+        if (p2_wheel) pause_movement();
+        else if (!action(input, feet, seated, now)) walk(input, feet, now);
+        const auto head = point(N::PED::GET_PED_BONE_COORDS(actor_, 31086, {})); // SKEL_Head
+        const auto pose = coop::orbit_pose(orbit_, coop::shoulder_focus(feet, head), aiming);
+        const bool can_fire = !seated && !p2_wheel && !wheel_was_open && now >= action_until_;
+        profile_.update(actor_, feet, pose, can_fire && input.right_trigger > 30, now);
+        update_radar(protagonist, feet);
 
         if (!viewport_ready.load()) {
             status_ = Status::ViewUnavailable;
@@ -223,12 +239,17 @@ public:
             begin_views(now);
         }
 
+        if ((ticket_ & 1) && p1_wheel) {
+            next_ticket(now, false);
+            return;
+        }
         if (coop::captured.load() == ticket_) {
             if (recovery_attempts_ && ++stable_captures_ == 8) {
                 recovery_attempts_ = 0;
                 log("split: both views recovered with P2 still present");
             }
-            select_next_view(feet);
+            const bool p2 = !p1_wheel && !(ticket_ & 1);
+            next_ticket(now, p2, p2 ? pose : coop::ViewPose{});
             return;
         }
         const auto frames = coop::presents.load(std::memory_order_relaxed);
@@ -250,6 +271,9 @@ private:
         coop::display.store(false);
         coop::composed.store(false);
         coop::p2_aiming.store(false);
+        coop::p1_weapon_wheel.store(false);
+        coop::p2_weapon_wheel.store(0);
+        profile_.cancel_wheel();
         coop::RequestViewport(0);
     }
 
@@ -269,10 +293,14 @@ private:
         recovery_attempts_ = std::min(recovery_attempts_ + 1, 4u);
     }
 
-    void select_next_view(coop::Point feet) {
-        const bool next_is_p2 = !(ticket_ & 1);
-        next_ticket(GetTickCount64(), next_is_p2,
-            next_is_p2 ? coop::orbit_pose(orbit_, feet, coop::p2_aiming.load()) : coop::ViewPose{});
+    void update_radar(shvi_entity_ref protagonist, coop::Point feet) {
+        const auto relative = point(N::ENTITY::GET_ENTITY_COORDS(protagonist, true)) + feet * -1.0f;
+        if (!finite(relative)) { coop::p2_radar.store(0); return; }
+        const auto right = orbit_.right(), forward = orbit_.forward();
+        const auto scale = 115.0f / std::max(50.0f, std::hypot(relative.x, relative.y));
+        const int x = 128 + static_cast<int>((relative.x * right.x + relative.y * right.y) * scale);
+        const int y = 128 - static_cast<int>((relative.x * forward.x + relative.y * forward.y) * scale);
+        coop::p2_radar.store(0x10000u | (unsigned(y) << 8) | unsigned(x));
     }
 
     void begin_views(std::uint64_t now) {
@@ -369,7 +397,7 @@ private:
 
     shvi_entity_ref actor_{};
     std::uint64_t ticket_{}, generation_{}, last_tick_{}, last_task_{}, retry_at_{};
-    std::uint64_t action_until_{};
+    std::uint64_t action_until_{}, p1_wheel_until_{};
     unsigned recovery_attempts_{}, stable_captures_{};
     bool moving_{}, cleanup_pending_{}, jump_held_{}, vehicle_held_{};
     Status status_{Status::Idle}, result_{Status::Idle};
@@ -445,7 +473,7 @@ extern "C" SHVI_PLUGIN_EXPORT int shvi_plugin_load(const shvi_api* api) {
     coop::poll_menu_key = poll_menu_input;
     for (const char* name : {
         "PLAYER_PED_ID", "DOES_ENTITY_EXIST", "GET_ENTITY_COORDS", "GET_ENTITY_FORWARD_VECTOR",
-        "GET_ENTITY_HEADING", "IS_GAMEPLAY_CAM_RENDERING", "DELETE_PED", "IS_PED_DEAD_OR_DYING",
+        "GET_ENTITY_HEADING", "GET_PED_BONE_COORDS", "IS_GAMEPLAY_CAM_RENDERING", "DELETE_PED", "IS_PED_DEAD_OR_DYING",
         "SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", "TASK_GO_TO_COORD_ANY_MEANS", "TASK_STAND_STILL",
         "TASK_JUMP", "IS_PED_JUMPING", "IS_PED_FALLING", "IS_PED_IN_ANY_VEHICLE",
         "GET_VEHICLE_PED_IS_USING", "TASK_ENTER_VEHICLE", "TASK_LEAVE_VEHICLE", "IS_VEHICLE_DRIVEABLE",

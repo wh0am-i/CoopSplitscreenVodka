@@ -17,9 +17,17 @@ inline float distance_squared(Point a, Point b) {
     return dx * dx + dy * dy + dz * dz;
 }
 
+inline Point shoulder_focus(Point origin, Point head) {
+    const float height = head.z - origin.z;
+    const float offset = height >= -0.1f && height <= 2.2f && distance_squared(origin, head) < 5.0f
+        ? height - 0.22f : 0.65f;
+    return origin + Point{0, 0, offset};
+}
+
 struct Orbit {
+    static constexpr float radius = 4.1f;
     float yaw{};
-    float pitch{0.24f};
+    float pitch{0.14f};
 
     void look(float horizontal, float vertical, float seconds) {
         yaw = std::remainder(yaw - horizontal * seconds * 2.25f, 6.2831853f);
@@ -27,11 +35,18 @@ struct Orbit {
     }
     Point forward() const { return {-std::sin(yaw), std::cos(yaw), 0}; }
     Point right() const { return {std::cos(yaw), std::sin(yaw), 0}; }
-    Point focus(Point feet) const { return feet + Point{0, 0, 1.25f}; }
-    Point eye(Point feet) const {
-        return focus(feet) + forward() * (-4.6f * std::cos(pitch)) + Point{0, 0, 4.6f * std::sin(pitch)};
+    Point eye(Point focus) const {
+        return focus + forward() * (-radius * std::cos(pitch)) + Point{0, 0, radius * std::sin(pitch)};
     }
 };
+
+enum class RenderView : unsigned { Story, P1, P2 };
+
+// A native upscaler context is reused by the game across both views. P1
+// and ordinary Story Mode use the same camera and can share its history.
+inline bool history_cut(RenderView before, RenderView after) {
+    return (before == RenderView::P2) != (after == RenderView::P2);
+}
 
 inline float stick(std::int16_t raw) {
     const float n = std::clamp(static_cast<float>(raw) / 32767.0f, -1.0f, 1.0f);
