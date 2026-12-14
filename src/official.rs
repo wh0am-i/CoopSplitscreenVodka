@@ -28,7 +28,8 @@ pub(crate) const MANAGED: &[&str] = &[
 ];
 
 const CONFIG: &str = "launcher-config.json";
-const RELEASES: &[(&str, &str)] = &[("8ae22b02f19c", "0.7.3")];
+const RELEASES: &str = include_str!("official-releases.tsv");
+const LAUNCH_CONTRACT: &str = "windows-play-v1";
 
 pub(crate) struct Profile {
     pub(crate) path: PathBuf,
@@ -111,6 +112,7 @@ fn profile_path(installation: Option<&Path>, roaming: Option<&Path>) -> io::Resu
 
 pub(crate) struct Runtime {
     pub(crate) version: &'static str,
+    pub(crate) source_commit: &'static str,
     pub(crate) build: String,
 }
 
@@ -150,12 +152,32 @@ fn read_build(image: &[u8]) -> io::Result<Runtime> {
     }
     let build = found.ok_or_else(|| invalid("The VODKA executable has no readable build identity."))?;
     let (commit, stamp) = build.split_once('-').unwrap_or((build, ""));
-    let (_, version) = RELEASES.iter().find(|(known, _)| {
-        *known == commit && stamp.len() == 14 && stamp.bytes().all(|b| b.is_ascii_digit())
-    }).ok_or_else(|| invalid(format!(
+    let mut approved = release_catalog().filter(|(_, full_commit, contract)| {
+        *contract == LAUNCH_CONTRACT
+            && full_commit.get(..12) == Some(commit)
+            && stamp.len() == 14
+            && stamp.bytes().all(|b| b.is_ascii_digit())
+    });
+    let (version, source_commit, _) = approved.next().ok_or_else(|| invalid(format!(
         "Official VODKA build {build} has no verified CoopSplitscreen launch contract. Check for an updated CoopSplitscreen launcher."
     )))?;
-    Ok(Runtime { version, build: build.to_owned() })
+    if approved.next().is_some() {
+        return Err(invalid("Multiple approved VODKA releases match this build marker."));
+    }
+    Ok(Runtime { version, source_commit, build: build.to_owned() })
+}
+
+fn release_catalog() -> impl Iterator<Item = (&'static str, &'static str, &'static str)> {
+    RELEASES.lines().filter_map(|line| {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            return None;
+        }
+        let (version, fields) = line.split_once('\t')?;
+        let (commit, contract) = fields.split_once('\t')?;
+        (commit.len() == 40 && commit.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .then_some((version, commit, contract))
+    })
 }
 
 #[cfg(test)]
@@ -175,8 +197,25 @@ mod tests {
         let runtime = read_build(current).unwrap();
         assert_eq!(runtime.version, "0.7.3");
         assert_eq!(runtime.build, "8ae22b02f19c-20261214171456");
+        assert_eq!(runtime.source_commit, "8ae22b02f19c15bf0da60a8f0d4fb076004e88f7");
         assert!(read_build(b"VODKA-BUILD-ID:3a9ae0c75d36-cachefix;").is_err());
         assert!(read_build(b"VODKA-BUILD-ID:123456789abc-20270101140045;").is_err());
         assert!(read_build(&[current.as_slice(), b"VODKA-BUILD-ID:other;"].concat()).is_err());
+    }
+
+    #[test]
+    fn the_release_catalog_has_one_valid_row_per_version_and_build_prefix() {
+        let mut versions = std::collections::BTreeSet::new();
+        let mut prefixes = std::collections::BTreeSet::new();
+        let rows = RELEASES.lines().filter(|line| !line.trim().is_empty() && !line.trim().starts_with('#'));
+        assert_eq!(release_catalog().count(), rows.count());
+        for (version, commit, contract) in release_catalog() {
+            assert_eq!(contract, LAUNCH_CONTRACT);
+            assert_eq!(version.split('.').count(), 3);
+            assert!(version.split('.').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())));
+            assert!(versions.insert(version));
+            assert!(prefixes.insert(&commit[..12]));
+        }
+        assert!(!versions.is_empty());
     }
 }

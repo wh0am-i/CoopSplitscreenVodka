@@ -288,6 +288,7 @@ fn run() -> io::Result<ExitCode> {
     println!("CoopSplitscreenVodka {BUILD_ID}");
     let identity = format!("VODKA {} ({})", launch.runtime.version, launch.runtime.build);
     println!("{identity}");
+    println!("VODKA source commit: {}", launch.runtime.source_commit);
     println!("VODKA executable: {}", launch.exe.display());
     println!("Official VODKA settings: {}", profile.path.display());
     println!("Game folder: {}", launch.game_exe.parent().expect("validated game executable").display());
@@ -310,7 +311,13 @@ fn run() -> io::Result<ExitCode> {
     let log = logs.join(format!("vodka-{BUILD_ID}-{}-{}.log", time.as_millis(), std::process::id()));
     let mut output = File::create_new(&log)?;
     use io::Write;
-    writeln!(output, "{identity}\nVODKA executable: {}\nOfficial VODKA settings: {}", launch.exe.display(), profile.path.display())?;
+    writeln!(
+        output,
+        "{identity}\nVODKA source commit: {}\nVODKA executable: {}\nOfficial VODKA settings: {}",
+        launch.runtime.source_commit,
+        launch.exe.display(),
+        profile.path.display(),
+    )?;
     println!("Log: {}", log.display());
     #[cfg(windows)]
     let status = panel::run_game(command, output, &log, slots, runtime, &launch.data)?;
