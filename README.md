@@ -4,9 +4,9 @@ Projeto independente de multiplayer local em tela dividida para GTA VI no VODKA.
 
 ## Launcher
 
-Na primeira execução, `Play-CoopSplitscreenVodka.bat` pede apenas a pasta do VODKA e a pasta do jogo. Depois de salvar, continua a mesma execução. Nas próximas, usa e exibe os caminhos salvos sem perguntar novamente. Para alterar as duas pastas explicitamente, execute `Play-CoopSplitscreenVodka.bat --setup`.
+Save the game and runtime folders in the official VODKA launcher. Run `Play-CoopSplitscreenVodka.bat --check` to see the executable, release, embedded build and resolved paths without starting the game. Run the BAT without arguments to play. For a portable installation, use `--setup` to select the folder containing its official launcher.
 
-As escolhas ficam em `runtime/paths.local.json`, ignorado pelo Git. O launcher aproveita as configurações locais existentes da mesma instalação do VODKA, incluindo cache, dados e opções gráficas. Quando essas pastas não estão configuradas, procura o cache e os dados nos locais padrão do VODKA. Cada execução escreve um log em `runtime/logs`.
+The Coop launcher reads the official profile on each invocation. Changes to the runtime path, game assets, graphics, cache and data settings take effect on the next launch. The Coop launcher keeps its own controller assignments and adds its split module and input overrides. Each session records its runtime provenance under `runtime/logs`.
 
 Use `Play-CoopSplitscreenVodka.bat --check` para conferir executável, argumentos, cache, DLL e ScriptHook sem abrir o jogo. O BAT sem argumentos carrega o protótipo horizontal, mas inicia sem P2. O log deve indicar `Mod CoopSplitscreenVodka-<build> loaded`.
 

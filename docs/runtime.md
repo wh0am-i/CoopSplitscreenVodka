@@ -24,3 +24,10 @@ O [protótipo horizontal](split-prototype.md) usa a API `ped_create` do ScriptHo
 - **Integração híbrida.** A direção inicial é manter o contexto narrativo do P1 e usar os sistemas nativos por entidade onde houver evidência de que aceitam um segundo controlador. Estado de interface ou persistência próprio deve ser adicionado quando sua necessidade estiver demonstrada.
 
 O modo `pairs` do LarpCity VR mostra uma técnica para produzir duas perspectivas em iterações sucessivas com o relógio retido na segunda. Para o split-screen, o teste deve observar execução de física, IA e scripts e confirmar a renderização de duas vistas do mesmo estado; relógio estacionário serve apenas como uma dessas observações. [Implementação do VR](https://github.com/BVRMods/larp-vr/blob/ff34545cb264384b3a064347eac0820cd559d490/crates/larp-gpu/src/vr/sixdof.rs)
+# Official VODKA profile
+
+The BAT uses the runtime selected by the official Windows launcher. It reads the roaming launcher profile by default and uses the portable profile when the selected official launcher folder contains one. The Coop-local profile records only the optional launcher-folder selection for this purpose. Existing legacy fields remain on disk for rollback.
+
+The launch adapter implements the v0.7.3 Play settings contract and accepts the release build marker for commit `8ae22b02f19c`. Review the upstream Play configuration, native input and mod search behavior before adding a release marker. An unsupported executable or a conflicting extra native-mod directory stops startup with a specific error. Mods beside the official executable remain in the runtime's normal discovery path.
+
+`--check` reads the profile, verifies the selected runtime and required files, and prints the command arguments without starting a child process. Updates remain the responsibility of the official launcher. The Coop launch holds the existing installation lock while it supervises the runtime.
