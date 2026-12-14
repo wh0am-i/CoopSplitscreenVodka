@@ -40,6 +40,10 @@ pub(crate) fn load(local: &Value) -> io::Result<Profile> {
     let roaming = env::var_os("APPDATA").map(PathBuf::from);
     let saved = configured_path(&local["paths"], "officialLauncherDir");
     let path = profile_path(saved.as_deref(), roaming.as_deref())?;
+    read_profile(path)
+}
+
+pub(crate) fn read_profile(path: PathBuf) -> io::Result<Profile> {
     let config = setup::read_json(&path)?.ok_or_else(|| {
         invalid(format!(
             "Official VODKA settings are unavailable at {}. Save the folders in the official launcher first.",

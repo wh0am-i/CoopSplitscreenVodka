@@ -14,6 +14,8 @@ mod hotkey;
 mod keyboard;
 #[cfg(windows)]
 mod panel;
+#[cfg(windows)]
+mod validation;
 
 use serde_json::Value;
 #[cfg(not(windows))]
@@ -102,10 +104,16 @@ impl Launch {
         Ok(Self { exe, runtime: engine, game_exe, cache, data, shaders, bindings, mods, input, module, options, theme })
     }
 
-    fn command(&self) -> io::Result<Command> {
+    fn command(&self, scratch: Option<&Path>) -> io::Result<Command> {
         let install = self.exe.parent().expect("validated executable");
         let game = self.game_exe.parent().expect("validated game executable");
         let mut command = Command::new(&self.exe);
+        #[cfg(windows)]
+        if let Some(scratch) = scratch {
+            validation::game_environment(&mut command, scratch)?;
+        }
+        #[cfg(not(windows))]
+        let _ = scratch;
         for key in official::MANAGED {
             command.env_remove(key);
         }
@@ -127,8 +135,9 @@ impl Launch {
             ("LARP_STREAMLINE_DIR", "streamline", &["sl.interposer.dll"][..]),
             ("LARP_DLSS_INT8_DIR", "dlss-int8", &["dlssg_sm86.dll"][..]),
         ] {
-            let path = [install.join(folder), game.join("bin").join(folder)]
+            let path = [Some(install.join(folder)), scratch.is_none().then(|| game.join("bin").join(folder))]
                 .into_iter()
+                .flatten()
                 .find(|dir| markers.iter().any(|marker| dir.join(marker).is_file()))
                 .or_else(|| matches!(folder, "dlss" | "fsr" | "xess" | "dlss-int8").then(|| install.join(folder)));
             if let Some(path) = path.filter(|_| folder != "dlss-int8" || self.options["dlssInt8"].as_str().is_some_and(|v| v != "off")) {
@@ -255,36 +264,61 @@ fn apply_options(command: &mut Command, options: &Value) {
 
 fn run() -> io::Result<ExitCode> {
     enum Mode { Play, Check, Setup }
-    let mode = match env::args_os().skip(1).collect::<Vec<_>>().as_slice() {
-        [] => Mode::Play,
-        [flag] if flag == "--split" => Mode::Play, // Legacy alias.
-        [flag] if flag == "--check" => Mode::Check,
-        [flag] if flag == "--setup" => Mode::Setup,
-        [flag, check] if flag == "--split" && check == "--check" => Mode::Check,
-        _ => return Err(invalid("Usage: Play-CoopSplitscreenVodka.bat [--check | --setup]")),
+    let (mode, isolated) = match env::args_os().skip(1).collect::<Vec<_>>().as_slice() {
+        [] => (Mode::Play, false),
+        [flag] if flag == "--split" => (Mode::Play, false), // Legacy alias.
+        [flag] if flag == "--check" => (Mode::Check, false),
+        [flag] if flag == "--setup" => (Mode::Setup, false),
+        [flag, check] if flag == "--split" && check == "--check" => (Mode::Check, false),
+        [flag] if flag == "--validation" => (Mode::Play, true),
+        [flag, check] if flag == "--validation" && check == "--check" => (Mode::Check, true),
+        _ => return Err(invalid("Usage: Play-CoopSplitscreenVodka.bat [--check | --setup | --validation [--check]]")),
     };
     let executable = env::current_exe()?;
     let runtime = executable.parent().expect("launcher executable directory");
-    let config = setup::load(runtime);
     if matches!(mode, Mode::Setup) {
+        let config = setup::load(runtime);
         if let Err(error) = &config { eprintln!("Previous setup could not be read: {error}"); }
         setup::configure(runtime, config.ok().flatten())?;
         return Ok(ExitCode::SUCCESS);
     }
-    let profile = official::load(&config?.unwrap_or_default())?;
+    #[cfg(not(windows))]
+    if isolated {
+        return Err(invalid("Native validation requires Windows."));
+    }
     #[cfg(windows)]
-    let _lease = if matches!(mode, Mode::Play) {
+    let fixture = if isolated { Some(validation::Fixture::open(runtime)?) } else { None };
+    #[cfg(windows)]
+    let profile = if let Some(fixture) = &fixture {
+        official::read_profile(fixture.profile())?
+    } else {
+        official::load(&setup::load(runtime)?.unwrap_or_default())?
+    };
+    #[cfg(not(windows))]
+    let profile = official::load(&setup::load(runtime)?.unwrap_or_default())?;
+    #[cfg(windows)]
+    let _official_lease = if !isolated && matches!(mode, Mode::Play) {
         let exe = setup::vodka_executable(required_path(&profile.config["paths"], "larpExe")?)?;
         Some(official::installation_lease(&exe)?)
     } else {
         None
     };
     let launch = Launch::from_config(profile.config, runtime)?;
+    #[cfg(windows)]
+    let scratch = fixture.as_ref().map(|fixture| fixture.verify(&launch)).transpose()?;
+    #[cfg(not(windows))]
+    let scratch: Option<&Path> = None;
+    #[cfg(windows)]
+    let _fixture_lease = if isolated && matches!(mode, Mode::Play) {
+        Some(official::installation_lease(&launch.exe)?)
+    } else {
+        None
+    };
     let slots = controllers::load(runtime).unwrap_or_else(|error| {
         eprintln!("Ignoring invalid local controller settings: {error}");
         controllers::DEFAULT_SLOTS
     });
-    let command = launch.command()?;
+    let command = launch.command(scratch)?;
     println!("CoopSplitscreenVodka {BUILD_ID}");
     let identity = format!("VODKA {} ({})", launch.runtime.version, launch.runtime.build);
     println!("{identity}");
