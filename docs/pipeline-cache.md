@@ -1,4 +1,12 @@
-# Cache de pipelines no VODKA 0.7.0
+# Cache oficial da versão 0.8.1
+
+A build atual usa o executável oficial e o cache do perfil do VODKA. A [implementação do manifesto v2](https://github.com/skuza-oss/vodka/blob/da4549a766325faecbd58d7c0b830b1614d2b44b/crates/larp-gpu/src/pipeline/manifest.rs) mantém um arquivo por identidade. O caminho de mods participa da identidade, portanto as atualizações substituem o conteúdo de `runtime/split/active` e preservam o nome da pasta. O adaptador usa `runtime/host-input`.
+
+Na primeira execução, o Coop pode ter de mapear os binários existentes mesmo quando o launcher oficial já tem um manifesto. Compare `skipped_with_blob`, `loaded_with_blob`, `made_without`, `refused` e `damaged` no log de inicialização. O indicador de progresso sozinho não mede recompilações. A opção `--check` só verifica o caminho e a presença do índice.
+
+## Histórico do patch para 0.7.0
+
+A seção abaixo descreve o port anterior. A integração atual dispensa esse patch.
 
 O VODKA 0.7.0 grava em `warm-manifest-v1.bin` o mapeamento entre as chaves dos pipelines do jogo e os binários D3D12. O arquivo aceita uma única identidade. Quando dois launchers criam identidades diferentes no mesmo cache, a gravação de um substitui o mapa do outro. O VODKA então volta a descrever os pipelines para localizar os binários existentes. [Implementação na versão 0.7.0](https://github.com/skuza-oss/vodka/blob/ad61e45734ef790fe2de3f16e425eb566e48fc2d/crates/larp-gpu/src/pipeline/manifest.rs)
 

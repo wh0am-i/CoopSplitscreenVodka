@@ -2,13 +2,13 @@
 
 O módulo `CoopSplitscreenStory.asi` usa o SDK do ScriptHook VI v0.5.0, commit `d19b57468378d7272b20da71fdc5cc53b72175fc`. O VODKA carrega o core pelo diretório de mods do launcher padrão. O core aguarda a imagem do jogo e registra o módulo de história e o callback D3D12. Nenhum arquivo do jogo ou executável do VODKA é distribuído por este projeto. [ScriptHook VI v0.5.0](https://github.com/modpapi/scripthook-vi/tree/d19b57468378d7272b20da71fdc5cc53b72175fc)
 
-No Modo História, **Add player 2** no menu F8 solicita ao módulo uma nova entidade. O movimento usa a entrada do P2 e a orientação de sua câmera. O avatar usa as tarefas de entidades da engine. O P1 mantém a identidade do save e recebe o gamepad lógico do VODKA.
+No Modo História, **Split prototype (NPC)** no menu F8 solicita ao módulo uma nova entidade. O movimento usa a entrada do P2 e a orientação de sua câmera. O avatar usa as tarefas de entidades da engine. O P1 mantém a identidade do save e recebe o gamepad lógico do VODKA.
 
 ## Menu e comunicação
 
 O módulo carregado pelo jogo recebe F8 e desenha o menu no back buffer D3D12, depois da composição das câmeras. O launcher publica o conteúdo do menu, as entradas e as solicitações na seção compartilhada da sessão. O campo reservado de P2 carrega o token de 16 bits do pedido. O módulo de história devolve esse token junto do estado observado. A indicação de divisão ativa exige que o compositor tenha desenhado as duas vistas. O menu aceita teclado e direcional, neutraliza os dois personagens e espera soltar as teclas ou botões de navegação antes de devolver o controle.
 
-O backend SDL de gamepad do VODKA recebe o adaptador em `runtime/host-input/SDL3.dll` via `LARP_SDL_PATH`. Essa biblioteca implementa a interface de gamepad usada pelo VODKA 0.7.0 e fornece somente um dispositivo virtual, alimentado pelo P1. A leitura paralela de teclado e controle PlayStation pelo VODKA fica desativada durante essa sessão, e o P2 recebe suas amostras diretamente do launcher. O menu exige a confirmação de que o adaptador iniciou para permitir a criação do P2. O teclado/mouse usa o mapeamento do mod e o mouse alimenta os eixos do analógico direito. O protótipo oferece controles XInput e não encaminha vibração.
+O backend SDL de gamepad do VODKA recebe o adaptador em `runtime/host-input/SDL3.dll` via `LARP_SDL_PATH`. Essa biblioteca implementa a interface de gamepad usada pelo VODKA 0.8.1 e fornece somente um dispositivo virtual, alimentado pelo P1. A leitura paralela de teclado e controle PlayStation pelo VODKA fica desativada durante essa sessão, e o P2 recebe suas amostras diretamente do launcher. O menu exige a confirmação de que o adaptador iniciou para permitir a criação do P2. O teclado/mouse usa o mapeamento do mod e o mouse alimenta os eixos do analógico direito. O protótipo oferece controles XInput e não encaminha vibração.
 
 ## Renderização
 
@@ -51,7 +51,7 @@ Prepare o diretório de mods do protótipo usado pelo launcher padrão.
 ```text
 runtime/
   host-input/SDL3.dll
-  split/<build>/
+  split/active/
     CoopSplitscreenVodka-<build>.dll
     ScriptHookVI.dll
     shvi/
@@ -62,4 +62,4 @@ runtime/
 
 Use a tabela `nativedb/db/1794606036/native_table_full.json` do mesmo commit, com o nome acima. `SDL3.dll` é uma segunda cópia da DLL Rust desta build. A instalação do VODKA continua com seus próprios arquivos. Antes de iniciar, `Play-CoopSplitscreenVodka.bat --check` verifica os caminhos e os módulos. Consulte as licenças e atribuições do [ScriptHook VI](https://github.com/modpapi/scripthook-vi).
 
-Durante a verificação manual, procure em `runtime/split/<build>/shvi/shvi.log` os registros de criação do P2, prontidão da câmera e composição horizontal. Compare a posição dos dois personagens e mova cada câmera. O protótipo fecha a composição quando o título deixa de fornecer quadros confirmados. Testes isolados de matemática ou GPU não comprovam essa integração em jogo.
+Durante a verificação manual, procure em `runtime/split/active/shvi/shvi.log` os registros de criação do P2, prontidão da câmera e composição horizontal. Compare a posição dos dois personagens e mova cada câmera. O protótipo fecha a composição quando o título deixa de fornecer quadros confirmados. Testes isolados de matemática ou GPU não comprovam essa integração em jogo.
