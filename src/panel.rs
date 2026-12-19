@@ -220,15 +220,14 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, message: u32, wparam: WPARAM, l
 
 pub(crate) fn run_game(
     mut command: Command,
-    mut output: File,
+    output: File,
     log_path: &Path,
     slots: [u8; 4],
     runtime: &Path,
     data: &Path,
 ) -> io::Result<ExitStatus> {
     let diagnostic = command.get_envs().any(|(key, value)| key == "COOP_SPLITSCREEN_DIAGNOSTIC" && value.is_some());
-    let log_reader = File::open(log_path);
-    let mut publisher = Publisher::create()?;
+    let publisher = Publisher::create()?;
     let mut child = command
         .env(ENVIRONMENT_KEY, publisher.name())
         .stdin(Stdio::null())
@@ -236,6 +235,43 @@ pub(crate) fn run_game(
         .stderr(output.try_clone()?)
         .spawn()?;
     let process = child.id();
+    let probe = File::open(log_path).and_then(|file| Probe::connect(process, file))
+        .inspect_err(|error| eprintln!("CoopSplitscreenVodka: could not observe Story state: {error}")).ok();
+    with_inputs(process, output, slots, publisher, probe, runtime, data, diagnostic, || child.wait())
+}
+
+pub(crate) fn official_input(process: u32, runtime: &Path) -> io::Result<()> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::{Foundation::WAIT_OBJECT_0, System::Threading::{
+        INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    }};
+    let name = std::env::var(ENVIRONMENT_KEY).map_err(|_| io::ErrorKind::InvalidInput)?;
+    let publisher = Publisher::attach(name, process)?;
+    // SAFETY: the worker only needs to wait for the original host to exit.
+    let process_handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, process) };
+    if process_handle.is_null() { return Err(io::Error::last_os_error()); }
+    // SAFETY: OpenProcess returned a new handle owned by this worker.
+    let host = unsafe { OwnedHandle::from_raw_handle(process_handle) };
+    let mut output = File::create(runtime.join("input.log"))?;
+    log(&mut output, format_args!("official launcher host={process} build={}", env!("COOP_BUILD_ID")));
+    let slots = controllers::load(runtime).unwrap_or(controllers::DEFAULT_SLOTS);
+    let data = std::env::var_os("LARP_DATA_DIR").map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute()).unwrap_or_else(|| runtime.join("no-profile"));
+    with_inputs(process, output, slots, publisher, None, runtime, &data, false, || {
+        // SAFETY: host stays alive throughout the wait and has SYNCHRONIZE access.
+        if unsafe { WaitForSingleObject(host.as_raw_handle(), INFINITE) } == WAIT_OBJECT_0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    })
+}
+
+fn with_inputs<T>(
+    process: u32, mut output: File, slots: [u8; 4], mut publisher: Publisher,
+    probe: Option<Probe>, runtime: &Path, data: &Path, diagnostic: bool,
+    wait: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
     let running = AtomicBool::new(true);
     let pads = Mutex::new(std::array::from_fn(|i| PlayerInput {
         slot: i as u8 + 1, ..Default::default()
@@ -253,13 +289,12 @@ pub(crate) fn run_game(
         if let Err(error) = thread::Builder::new().name("coop-diagnostics".into()).spawn_scoped(
             scope,
             || {
-                let probe = log_reader.and_then(|file| Probe::connect(process, file));
                 run(process, &running, &mut output, slots, &mut publisher, probe, runtime, data, &pads, diagnostic);
             },
         ) {
             eprintln!("CoopSplitscreenVodka: diagnostics worker could not start: {error}");
         }
-        let status = child.wait();
+        let status = wait();
         running.store(false, Ordering::Relaxed);
         status
     })
@@ -271,7 +306,7 @@ fn run(
     output: &mut File,
     slots: [u8; 4],
     publisher: &mut Publisher,
-    probe: io::Result<Probe>,
+    probe: Option<Probe>,
     runtime: &Path,
     data: &Path,
     pads: &Mutex<[PlayerInput; 4]>,
@@ -285,10 +320,7 @@ fn run(
     log(output, format_args!("input bridge ready; devices {}", slots.map(device_label).join(", ")));
     let window = panel.as_ref().map_or(null_mut(), |(window, _)| *window);
     keyboard::register_mouse(window);
-    if let Err(error) = &probe {
-        log(output, format_args!("could not observe story state: {error}"));
-    }
-    panel_loop(window, process, running, output, slots, publisher, probe.ok(), runtime, data, pads, diagnostic);
+    panel_loop(window, process, running, output, slots, publisher, probe, runtime, data, pads, diagnostic);
     publisher.publish_menu(MenuFrame::CLOSED);
     publisher.publish(false, slots.map(|slot| PlayerInput { slot, ..Default::default() }));
     if let Ok((window, module)) = panel {

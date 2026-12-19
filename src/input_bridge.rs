@@ -155,6 +155,14 @@ pub struct Publisher {
 }
 
 impl Publisher {
+    pub fn attach(name: String, owner: u32) -> io::Result<Self> {
+        if !name.starts_with(&format!("{NAME_PREFIX}{owner}-")) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let view = View::open(&name, FILE_MAP_READ | FILE_MAP_WRITE)?;
+        Ok(Self { name, view, menu: MenuFrame::CLOSED })
+    }
+
     pub fn create() -> io::Result<Self> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(io::Error::other)?;
         let name = format!("{NAME_PREFIX}{}-{}", std::process::id(), now.as_nanos());

@@ -7,6 +7,12 @@ if(NOT EXISTS "${SHVI_SDK}/shvi/shvi.h")
 endif()
 
 enable_testing()
+add_library(coop_official SHARED official_mod.cpp)
+target_compile_definitions(coop_official PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+set_target_properties(coop_official PROPERTIES OUTPUT_NAME CoopSplitscreen)
+add_executable(official_input_test official_input_test.cpp)
+target_compile_definitions(official_input_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+
 add_library(coop_story SHARED story.cpp compositor.cpp menu_bitmap.cpp player_profile.cpp viewport_camera.cpp
     frame_trace.cpp player_probe.cpp)
 target_compile_features(coop_story PRIVATE cxx_std_20)

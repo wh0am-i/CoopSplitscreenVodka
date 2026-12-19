@@ -45,18 +45,47 @@ fn mapped_inputs() -> Option<input_bridge::InputFrame> {
 }
 
 #[cfg(windows)]
+fn connect_inputs() -> std::io::Result<(input_bridge::Reader, input_bridge::Reply)> {
+    use input_bridge::{ENVIRONMENT_KEY, Publisher, Reader, Reply};
+    use std::{env, io, os::windows::process::CommandExt, process::{self, Command, Stdio}};
+
+    if let Ok(name) = env::var(ENVIRONMENT_KEY) {
+        return Ok((Reader::open(&name)?, Reply::open(&name)?));
+    }
+    if env::var("COOP_SPLITSCREEN_OFFICIAL").as_deref() != Ok("1") {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    // Keep the mapping alive with both views while ownership of the writer
+    // passes to the child. The official launcher owns the VODKA process.
+    let publisher = Publisher::create()?;
+    let name = publisher.name();
+    let session = (Reader::open(name)?, Reply::open(name)?);
+    let exe = env::current_exe()?;
+    let dir = exe.parent().ok_or(io::ErrorKind::InvalidInput)?.join("mods").join("CoopSplitscreen");
+    let child = Command::new(dir.join("coop-splitscreen-vodka-launcher.exe"))
+        .arg("--official-input").arg(process::id().to_string())
+        .env(ENVIRONMENT_KEY, name)
+        .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+    eprintln!("CoopSplitscreenVodka {}: official input worker {}", env!("COOP_BUILD_ID"), child.id());
+    Ok(session)
+}
+
+#[cfg(windows)]
+fn session() -> Option<&'static (input_bridge::Reader, input_bridge::Reply)> {
+    static SESSION: std::sync::OnceLock<Option<(input_bridge::Reader, input_bridge::Reply)>> = std::sync::OnceLock::new();
+    SESSION.get_or_init(|| connect_inputs()
+        .inspect_err(|e| eprintln!("CoopSplitscreenVodka: input startup failed: {e}")).ok()).as_ref()
+}
+
+#[cfg(windows)]
 fn session_reader() -> Option<&'static input_bridge::Reader> {
-    use input_bridge::{ENVIRONMENT_KEY, Reader};
-    static INPUT: std::sync::OnceLock<Option<Reader>> = std::sync::OnceLock::new();
-    INPUT.get_or_init(|| Reader::open(&std::env::var(ENVIRONMENT_KEY).ok()?).ok())
-        .as_ref()
+    Some(&session()?.0)
 }
 
 #[cfg(windows)]
 fn session_reply() -> Option<&'static input_bridge::Reply> {
-    use input_bridge::{ENVIRONMENT_KEY, Reply};
-    static REPLY: std::sync::OnceLock<Option<Reply>> = std::sync::OnceLock::new();
-    REPLY.get_or_init(|| Reply::open(&std::env::var(ENVIRONMENT_KEY).ok()?).ok()).as_ref()
+    Some(&session()?.1)
 }
 
 #[cfg(windows)]

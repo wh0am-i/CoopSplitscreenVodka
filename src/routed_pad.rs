@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! VODKA 0.8.1 merges all pads. Expose just the selected Story device.
-use crate::{input_bridge::{ENVIRONMENT_KEY, InputFrame, PlayerInput, Reply, TEST_P2_ON_STORY}, mapped_inputs};
-use std::{cell::Cell, ffi::{c_char, c_void}, ptr, sync::{OnceLock, atomic::{AtomicU64, Ordering}}};
+use crate::{input_bridge::{InputFrame, PlayerInput, TEST_P2_ON_STORY}, mapped_inputs, session_reply};
+use std::{cell::Cell, ffi::{c_char, c_void}, ptr, sync::atomic::{AtomicU64, Ordering}};
 
 const PAD: u32 = 1;
 thread_local! {
@@ -23,8 +23,7 @@ extern "C" fn coop_splitscreen_vodka_read_sdl_trigger_v1(index: u32) -> u64 {
 fn handle() -> *mut c_void { ptr::dangling_mut() }
 
 fn report_route(ready: bool) -> bool {
-    static ROUTE: OnceLock<Option<Reply>> = OnceLock::new();
-    let reply = ROUTE.get_or_init(|| Reply::open(&std::env::var(ENVIRONMENT_KEY).ok()?).ok());
+    let reply = session_reply();
     if let Some(reply) = reply {
         reply.set_route_ready(ready);
     }

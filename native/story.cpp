@@ -61,7 +61,11 @@ bool find_input_module() {
     wchar_t path[32768];
     const DWORD count = GetEnvironmentVariableW(L"COOP_SPLITSCREEN_INPUT_MODULE", path, DWORD(std::size(path)));
     if (count == 0 || count >= std::size(path)) return false;
-    const HMODULE module = GetModuleHandleW(path);
+    HMODULE module = GetModuleHandleW(path);
+    // ScriptHook can register our ASI before the host's first SDL poll.
+    if (!module && GetEnvironmentVariableW(L"COOP_SPLITSCREEN_OFFICIAL", nullptr, 0)) {
+        module = LoadLibraryW(path);
+    }
     if (!module) return false;
     read_inputs = reinterpret_cast<ReadInputs>(GetProcAddress(module, "coop_splitscreen_vodka_read_inputs_v1"));
     report_status = reinterpret_cast<ReportStatus>(GetProcAddress(module, "coop_splitscreen_vodka_report_story_v1"));

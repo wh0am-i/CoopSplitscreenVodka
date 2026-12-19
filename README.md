@@ -4,6 +4,26 @@ Projeto experimental de multiplayer local para GTA VI com VODKA 0.8.1 e ScriptHo
 
 ## Launcher
 
+O launcher oficial do VODKA 0.8.1 pode abrir o menu com **F8** quando o pacote abaixo está instalado na pasta do port e os mods estão habilitados. Reinicie o jogo após instalar. O executável original e o SDL original ficam intactos.
+
+```text
+mods/
+  CoopSplitscreen.dll
+  CoopSplitscreen/
+    SDL3.dll
+    coop-splitscreen-vodka-launcher.exe
+  ScriptHookVI.dll
+  shvi/
+    natives/1794606036.json
+    plugins/CoopSplitscreenStory.asi
+```
+
+Use o SDL do Coop e o executável da mesma build. O mod inicia o leitor de controles em segundo plano quando o jogo pede entrada. Ele encerra junto com a sessão. Nesta instalação, as atribuições e o log ficam em `mods/CoopSplitscreen/controllers.local.json` e `mods/CoopSplitscreen/input.log`. O log do ScriptHook fica em `mods/shvi/shvi.log`. O Coop assume a entrada de teclado e controle e desliga a geração de quadros no processo que carrega o mod. Para desativar essa integração, retire `CoopSplitscreen.dll` e o plugin do Coop com o jogo fechado.
+
+Para verificar a integração offline, copie `official_input_test.exe` ao lado de uma pasta `mods` preparada em um diretório de teste e execute a partir desse diretório. Ele abre e fecha o menu pela interface de eventos do Coop e confere o conteúdo retornado. Execute também com `--external` para verificar a preservação da configuração do BAT.
+
+### Launcher alternativo do Coop
+
 O BAT lê o perfil do launcher oficial, incluindo executável, jogo, shaders, cache, dados e opções de vídeo. Use `Play-CoopSplitscreenVodka.bat --setup` para indicar uma instalação portátil. As antigas opções locais de jogo e de cache ficam ignoradas. O Coop valida o identificador da build antes de iniciar e registra a versão e os caminhos em `runtime/logs`. Confira a configuração sem iniciar o jogo com `Play-CoopSplitscreenVodka.bat --check`.
 
 ## Teste nativo em uma tela

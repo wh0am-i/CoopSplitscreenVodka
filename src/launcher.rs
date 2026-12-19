@@ -290,6 +290,15 @@ fn parse_args(args: &[std::ffi::OsString]) -> io::Result<(Mode, Option<&str>)> {
 
 fn run() -> io::Result<ExitCode> {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    #[cfg(windows)]
+    if let [flag, owner] = args.as_slice() && flag == "--official-input" {
+        let pid = owner.to_str().and_then(|s| s.parse::<u32>().ok()).filter(|pid| *pid != 0)
+            .ok_or_else(|| invalid("Missing VODKA process id"))?;
+        let exe = env::current_exe()?;
+        let runtime = exe.parent().expect("input worker directory");
+        panel::official_input(pid, runtime)?;
+        return Ok(ExitCode::SUCCESS);
+    }
     let (mode, diagnostic) = parse_args(&args)?;
     let executable = env::current_exe()?;
     let runtime = executable.parent().expect("launcher executable directory");
