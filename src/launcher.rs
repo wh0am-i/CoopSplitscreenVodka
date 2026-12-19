@@ -2,6 +2,7 @@
 
 mod setup;
 mod controllers;
+mod official;
 #[cfg(any(windows, test))]
 mod menu;
 
@@ -39,7 +40,7 @@ fn configured_path(paths: &Value, key: &str) -> Option<PathBuf> {
 fn required_path(paths: &Value, key: &str) -> io::Result<PathBuf> {
     configured_path(paths, key)
         .filter(|path| path.is_absolute())
-        .ok_or_else(|| invalid(format!("Set {key} using Play-CoopSplitscreenVodka.bat --setup.")))
+        .ok_or_else(|| invalid(format!("Set {key} in the official VODKA launcher's folder settings.")))
 }
 
 fn require_file(path: &Path) -> io::Result<()> {
@@ -52,49 +53,45 @@ fn require_file(path: &Path) -> io::Result<()> {
 
 struct Launch {
     exe: PathBuf,
+    runtime: official::Runtime,
     game_exe: PathBuf,
     cache: PathBuf,
     data: PathBuf,
-    shaders: Option<PathBuf>,
+    shaders: PathBuf,
     bindings: Option<PathBuf>,
     mods: PathBuf,
     input: PathBuf,
     module: PathBuf,
     options: Value,
+    theme: Value,
 }
 
 impl Launch {
     fn from_config(config: Value, runtime: &Path) -> io::Result<Self> {
         let paths = &config["paths"];
         let exe = setup::vodka_executable(required_path(paths, "larpExe")?)?;
+        let engine = official::Runtime::inspect(&exe)?;
         let game_dir = required_path(paths, "gameDir")?;
         let game_exe = game_dir.join(setup::GAME_EXE);
         require_file(&game_exe)?;
         let install = exe.parent().expect("validated executable");
-        let directory = |key: &str, variable: &str, name: &str| {
-            let portable = install.join(name);
-            configured_path(paths, key)
-                .or_else(|| env::var_os(variable).map(PathBuf::from))
-                .filter(|path| path.is_absolute())
-                .or_else(|| portable.is_dir().then_some(portable))
-                .or_else(|| {
-                    let base = env::var_os("LOCALAPPDATA").map(PathBuf::from)?;
-                    base.is_absolute().then(|| base.join("larp").join(name))
-                })
-                .unwrap_or_else(|| runtime.join(name))
-        };
-        let cache = setup::verify_directory(directory("cacheDir", "LARP_CACHE_DIR", "cache"), true)?;
-        let data = setup::verify_directory(directory("dataDir", "LARP_DATA_DIR", "data"), true)?;
-        let shaders = configured_path(paths, "shaderReplace")
-            .filter(|path| path.is_absolute() && path.is_dir())
-            .or_else(|| exe.parent().map(|parent| parent.join("shader-replace")).filter(|path| path.is_dir()));
+        let cache = setup::verify_directory(required_path(paths, "cacheDir")?, true)?;
+        let data = setup::verify_directory(required_path(paths, "dataDir")?, true)?;
+        let shaders = configured_path(paths, "shaderReplace").unwrap_or_else(|| install.join("shader-replace"));
+        if !shaders.is_absolute() {
+            return Err(invalid("The official shader replacements folder must be absolute."));
+        }
+        let shaders = setup::verify_directory(shaders, false)?;
         let bindings = configured_path(paths, "bindings")
             .filter(|path| path.is_absolute() && path.is_file())
             .or_else(|| {
-                let fallback = game_dir.join("bindings.ini");
-                fallback.is_file().then_some(fallback)
+                [game_dir.join("bindings.ini"), data.join("bindings.ini")].into_iter().find(|p| p.is_file())
             });
-        let mods = runtime.join("split").join(BUILD_ID);
+        // LARP_MODS_DIR contributes to VODKA's warm-manifest-v2 identity.
+        // Version the module name, keep the active directory stable.
+        let mods = runtime.join("split").join("active");
+        let options = config.get("launch").cloned().unwrap_or_default();
+        official::check_mods(paths, &options, &mods)?;
         let input = runtime.join("host-input");
         let module = mods.join(format!("CoopSplitscreenVodka-{BUILD_ID}.dll"));
         for file in [
@@ -102,26 +99,35 @@ impl Launch {
             mods.join("shvi").join("plugins").join("CoopSplitscreenStory.asi"),
             mods.join("shvi").join("natives").join("1794606036.json"),
         ] { require_file(&file)?; }
-        let options = config.get("launch").cloned().unwrap_or_default();
+        for item in mods.read_dir()? {
+            let path = item?.path();
+            if path.file_name().and_then(|name| name.to_str()).is_some_and(|name| {
+                let lower = name.to_ascii_lowercase();
+                lower.starts_with("coopsplitscreenvodka-") && lower.ends_with(".dll")
+            }) && path != module {
+                return Err(invalid(format!("Another Coop build is in the active directory: {}", path.display())));
+            }
+        }
         console(&options)?;
-        Ok(Self { exe, game_exe, cache, data, shaders, bindings, mods, input, module, options })
+        let theme = config.get("theme").cloned().unwrap_or_default();
+        Ok(Self { exe, runtime: engine, game_exe, cache, data, shaders, bindings, mods, input, module, options, theme })
     }
 
     fn command(&self) -> io::Result<Command> {
         let install = self.exe.parent().expect("validated executable");
         let game = self.game_exe.parent().expect("validated game executable");
         let mut command = Command::new(&self.exe);
+        for key in official::MANAGED {
+            command.env_remove(key);
+        }
         command.current_dir(install)
             .env("LARP_GAME_DIR", game)
             .env("LARP_CACHE_DIR", &self.cache)
             .env("LARP_DATA_DIR", &self.data)
             .env("LARP_MODS_DIR", &self.mods)
-            .env_remove("LARP_NO_MODS")
+            .env("LARP_SHADER_REPLACE", &self.shaders)
             .env("LARP_LOG", "info")
             .env("NO_COLOR", "1");
-        command.env_remove("LARP_SHADER_REPLACE");
-        if let Some(shaders) = &self.shaders { command.env("LARP_SHADER_REPLACE", shaders); }
-        command.env_remove("LARP_MNK_BINDINGS");
         if let Some(bindings) = &self.bindings {
             command.env("LARP_MNK_BINDINGS", bindings);
         }
@@ -132,16 +138,16 @@ impl Launch {
             ("LARP_STREAMLINE_DIR", "streamline", &["sl.interposer.dll"][..]),
             ("LARP_DLSS_INT8_DIR", "dlss-int8", &["dlssg_sm86.dll"][..]),
         ] {
-            command.env_remove(key);
-            if let Some(path) = [install.join(folder), game.join("bin").join(folder)]
+            let path = [install.join(folder), game.join("bin").join(folder)]
                 .into_iter()
                 .find(|dir| markers.iter().any(|marker| dir.join(marker).is_file()))
-            {
+                .or_else(|| matches!(folder, "dlss" | "fsr" | "xess" | "dlss-int8").then(|| install.join(folder)));
+            if let Some(path) = path.filter(|_| folder != "dlss-int8" || self.options["dlssInt8"].as_str().is_some_and(|v| v != "off")) {
                 command.env(key, path);
             }
         }
-        command.env_remove("LARP_MFG_UNLOCKER");
-        if enabled(&self.options, "useMfgUnlocker", false)
+        if enabled(&self.options, "useMfgUnlocker", true)
+            && command.get_envs().any(|(key, value)| key == "LARP_STREAMLINE_DIR" && value.is_some())
             && let Some(path) = [
                 self.options["mfgUnlocker"].as_str().filter(|path| !path.is_empty()).map(PathBuf::from),
                 Some(install.join("mfg").join("MFGUnlocker.dll")),
@@ -150,6 +156,7 @@ impl Launch {
         {
             command.env("LARP_MFG_UNLOCKER", path);
         }
+        command.env("LARP_OVERLAY_THEME", official::theme_env(&self.theme));
         apply_options(&mut command, &self.options);
         command.args(["run"]).arg(&self.game_exe).args(["--execute", "--console", console(&self.options)?]);
         for (key, flag) in [("streamBudget", "--stream-budget"), ("cardBudget", "--card-budget")] {
@@ -161,8 +168,7 @@ impl Launch {
         if enabled(&self.options, "skipIntro", true) {
             command.arg("-skipToIIS");
         }
-        // The input adapter supplies the sole P1 device. Disable the parallel
-        // keyboard and HID readers in the host to keep P2 out of that device.
+        // Keep the title's single input route exclusive to the selected device.
         command
             .env("COOP_SPLITSCREEN_INPUT_MODULE", &self.module)
             .env("LARP_SDL_PATH", &self.input)
@@ -178,7 +184,7 @@ impl Launch {
 fn console(options: &Value) -> io::Result<&str> {
     match options["console"].as_str().unwrap_or("series-s") {
         value @ ("series-s" | "series-x") => Ok(value),
-        _ => Err(invalid("Select Series S or Series X using Play-CoopSplitscreenVodka.bat --setup.")),
+        _ => Err(invalid("Select Series S or Series X in the official VODKA launcher.")),
     }
 }
 
@@ -224,6 +230,7 @@ fn apply_options(command: &mut Command, options: &Value) {
         ("allowTearing", "LARP_NO_TEARING", true, "1"),
         ("asyncCompute", "LARP_ASYNC_COMPUTE", true, "0"),
         ("weatherFix", "LARP_WEATHER_FIX", false, "1"),
+        ("rainFix", "LARP_RAIN_FIX", false, "1"),
         ("hidePipelineBanner", "LARP_HIDE_PIPELINE_BANNER", false, "1"),
     ] {
         command.env_remove(key);
@@ -242,9 +249,12 @@ fn apply_options(command: &mut Command, options: &Value) {
         Some("sdl") => { command.env("LARP_DUALSENSE", "auto").env("LARP_DS_SDL", "1"); }
         _ => {}
     }
-    command.env("LARP_RT", "hardware").env(
-        "LARP_SUBRENDER_WORKERS", options["subrenderWorkers"].as_u64().unwrap_or(8).to_string(),
-    );
+    command.env("LARP_RT", "hardware");
+    let workers = options["subrenderWorkers"].as_u64().unwrap_or(8);
+    if workers != 0 { command.env("LARP_SUBRENDER_WORKERS", workers.to_string()); }
+    if enabled(options, "gpuCrashDiagnostics", false) {
+        command.env("LARP_D3D12_DRED", "1");
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -289,12 +299,15 @@ fn run() -> io::Result<ExitCode> {
         setup::configure(runtime, config.ok().flatten())?;
         return Ok(ExitCode::SUCCESS);
     }
-    let config = match config? {
-        Some(config) => config,
-        None if matches!(mode, Mode::Play) => setup::configure(runtime, None)?,
-        None => return Err(invalid("Run Play-CoopSplitscreenVodka.bat --setup first.")),
+    let profile = official::load(&config?.unwrap_or_default())?;
+    #[cfg(windows)]
+    let _official_lease = if matches!(mode, Mode::Play) {
+        let exe = setup::vodka_executable(required_path(&profile.config["paths"], "larpExe")?)?;
+        Some(official::installation_lease(&exe)?)
+    } else {
+        None
     };
-    let launch = Launch::from_config(setup::resolve(config), runtime)?;
+    let launch = Launch::from_config(profile.config, runtime)?;
     let slots = controllers::load(runtime).unwrap_or_else(|error| {
         eprintln!("Ignoring invalid local controller settings: {error}");
         controllers::DEFAULT_SLOTS
@@ -306,15 +319,22 @@ fn run() -> io::Result<ExitCode> {
         println!("Diagnostic mode: {name} (F7 toggles the selected experiment)");
     }
     println!("CoopSplitscreenVodka {BUILD_ID}");
-    println!("VODKA folder: {}", launch.exe.parent().expect("validated executable").display());
+    let identity = format!("VODKA {} ({})", launch.runtime.version, launch.runtime.build);
+    println!("{identity}");
+    println!("VODKA source commit: {}", launch.runtime.source_commit);
+    println!("VODKA executable: {}", launch.exe.display());
+    println!("Official VODKA settings: {}", profile.path.display());
     println!("Game folder: {}", launch.game_exe.parent().expect("validated game executable").display());
     if matches!(mode, Mode::Check) {
         println!("Module: {}", launch.module.display());
         println!("Input adapter: {}", launch.input.join("SDL3.dll").display());
         println!("ScriptHook log: {}", launch.mods.join("shvi").join("shvi.log").display());
         println!("Cache: {}", launch.cache.display());
+        let pipelines = launch.cache.join("pipelines");
+        println!("Compiled pipeline index: {}", if pipelines.join("created-pipelines.bin")
+            .metadata().is_ok_and(|file| file.len() > 0) { "present" } else { "missing or empty" });
         println!("Data: {}", launch.data.display());
-        if let Some(shaders) = &launch.shaders { println!("Shader replacements: {}", shaders.display()); }
+        println!("Shader replacements: {}", launch.shaders.display());
         if let Some(bindings) = &launch.bindings { println!("Bindings: {}", bindings.display()); }
         println!("Arguments: {:?}", command.get_args().collect::<Vec<_>>());
         println!("Launch configuration verified.");
@@ -325,7 +345,16 @@ fn run() -> io::Result<ExitCode> {
     fs::create_dir_all(&logs)?;
     let time = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|error| invalid(error.to_string()))?;
     let log = logs.join(format!("vodka-{BUILD_ID}-{}-{}.log", time.as_millis(), std::process::id()));
-    let output = File::create_new(&log)?;
+    let mut output = File::create_new(&log)?;
+    use io::Write;
+    writeln!(
+        output,
+        "{identity}\nVODKA source commit: {}\nVODKA executable: {}\nOfficial VODKA settings: {}",
+        launch.runtime.source_commit,
+        launch.exe.display(),
+        profile.path.display(),
+    )?;
+    writeln!(output, "Coop {BUILD_ID} cache={} data={} shaders={}", launch.cache.display(), launch.data.display(), launch.shaders.display())?;
     println!("Log: {}", log.display());
     #[cfg(windows)]
     let status = panel::run_game(command, output, &log, slots, runtime, &launch.data)?;
@@ -381,12 +410,16 @@ mod tests {
     #[test]
     fn command_keeps_a_saved_resolution_and_optional_overrides() {
         let mut command = Command::new("vodka.exe");
-        apply_options(&mut command, &json!({"resolution": "1664x936", "asyncCompute": false}));
+        apply_options(&mut command, &json!({"resolution": "1920x1080", "asyncCompute": false,
+            "rainFix": true, "subrenderWorkers": 0}));
         let setting = |name| {
             command.get_envs().find(|(key, _)| *key == name)
                 .and_then(|(_, value)| value).and_then(|value| value.to_str())
         };
-        assert_eq!(setting("LARP_RESOLUTION"), Some("1664x936"));
+        assert_eq!(setting("LARP_RESOLUTION"), Some("1920x1080"));
+        assert_eq!(setting("LARP_RAIN_FIX"), Some("1"));
+        assert_eq!(setting("LARP_WEATHER_FIX"), None);
+        assert_eq!(setting("LARP_SUBRENDER_WORKERS"), None);
         assert_eq!(setting("LARP_ASYNC_COMPUTE"), Some("0"));
         assert_eq!(setting("LARP_VSYNC"), None);
     }

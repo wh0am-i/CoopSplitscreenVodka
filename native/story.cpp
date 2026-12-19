@@ -36,6 +36,8 @@ ToggleMenu toggle_menu{};
 std::atomic<bool> event_key_held{};
 std::atomic<std::uint64_t> last_menu_press{};
 const std::uint8_t* game_image{};
+std::size_t game_image_size{};
+bool prototype_ready{};
 std::atomic<bool> viewport_ready{};
 
 coop::Point point(Vec3 v) { return {v.x, v.y, v.z}; }
@@ -47,7 +49,7 @@ void log(const char* text) { shvi::api()->log(text); }
 enum class Scene { Gameplay, Pause, Frontend };
 
 Scene scene() {
-    // Same read-only Story Mode gates as VODKA v0.7.0. The DLL is accepted
+    // Same read-only Story Mode gates as VODKA v0.8.1. The DLL is accepted
     // only for this known game image before these bytes are read.
     const auto* state = static_cast<const volatile std::uint8_t*>(game_image);
     if (state[0x09848c01]) return Scene::Frontend;
@@ -108,7 +110,8 @@ public:
             return;
         }
         const int result = shvi::api()->ped_create(profile_.model(), spawn.x, spawn.y, spawn.z, heading, 7000, &actor_);
-        if (result != SHVI_OK || !present(actor_) || (actor_.lo == p1.lo && actor_.hi == p1.hi)) {
+        if (result != SHVI_OK || !present(actor_) || coop::SameActor(actor_, p1) ||
+            coop::SameActor(actor_, N::PLAYER::PLAYER_PED_ID()) || coop::SameActor(actor_, coop::OtherProtagonist())) {
             actor_ = {};
             profile_.abandon();
             char reason[96];
@@ -131,7 +134,10 @@ public:
         action_until_ = 0;
         p1_wheel_until_ = 0;
         jump_held_ = vehicle_held_ = false;
-        if (viewport_ready.load()) {
+        // Keep all viewport and temporal hooks out of a fresh Story input test.
+        static const bool installed = coop::InstallViewport(game_image, game_image_size);
+        viewport_ready.store(installed);
+        if (installed) {
             static const bool temporal = coop::InstallTemporalReset();
             (void)temporal;
             begin_views(last_tick_);
@@ -149,8 +155,14 @@ public:
         const auto until = GetTickCount64() + 2000;
         while (shvi::api()->script_owner_tick() != SHVI_OK && GetTickCount64() < until) shvi::wait(0);
         if (shvi::api()->script_owner_tick() == SHVI_OK) {
-            profile_.save(actor_, true);
-            if (present(actor_)) N::PED::DELETE_PED(shvi_p2u(&actor_));
+            if (coop::SameActor(actor_, N::PLAYER::PLAYER_PED_ID()) ||
+                coop::SameActor(actor_, coop::OtherProtagonist())) {
+                profile_.abandon();
+                log("split: Story owns this actor, skipping save and deletion");
+            } else {
+                profile_.save(actor_, true);
+                if (present(actor_)) N::PED::DELETE_PED(shvi_p2u(&actor_));
+            }
         } else {
             log("split: cleanup will be retried when the game assigns a script owner");
             cleanup_pending_ = true;
@@ -180,6 +192,7 @@ public:
         }
         const auto protagonist = N::PLAYER::PLAYER_PED_ID();
         if (current_scene != Scene::Gameplay || !present(protagonist) ||
+            coop::SameActor(actor_, protagonist) || coop::SameActor(actor_, coop::OtherProtagonist()) ||
             !present(actor_) || N::PED::IS_PED_DEAD_OR_DYING(actor_, false)) {
             stop(Status::LeftStory);
             return;
@@ -402,8 +415,10 @@ private:
 
 void script(void*) {
     PlayerTwo p2;
+    coop::PlayerProbe probe;
+    bool testing = false;
     std::uint16_t last_command = 0;
-    log("split: use the F8 co-op menu to add or remove P2 in free roam");
+    log("split: F8 Story device test (one native player) or explicit NPC prototype");
     const auto publish = [](std::uint16_t token, Status state) {
         report_status(token, static_cast<std::uint16_t>(state));
     };
@@ -411,7 +426,19 @@ void script(void*) {
     for (;;) {
         shvi::wait(0);
         InputFrame frame{};
-        if (read_inputs(&frame, sizeof(frame)) != 0 && frame.focused) {
+        const bool fresh = read_inputs(&frame, sizeof(frame)) != 0;
+        const bool requested = fresh && frame.players[0].reserved == coop::test_p2_on_story;
+        if (requested != testing) {
+            testing = requested;
+            log(testing ? "split: P2 device selected for the Story player" : "split: Story route restored to P1");
+        }
+        if (!p2.active() && !p2.pending() && fresh && frame.focused &&
+            scene() == Scene::Gameplay && shvi::api()->script_owner_tick() == SHVI_OK) {
+            coop::MenuFrame menu{};
+            const bool open = coop::read_menu(&menu, sizeof(menu)) && menu.selected;
+            probe.sample(frame, fresh, open, N::PLAYER::PLAYER_PED_ID(), {}, GetTickCount64());
+        }
+        if (fresh && frame.focused && !testing) {
             const auto token = frame.players[1].reserved;
             if ((token >> 1) != 0 && token != last_command) {
                 last_command = token;
@@ -424,7 +451,8 @@ void script(void*) {
                     if (p1.slot && p2_input.slot && p1.slot != p2_input.slot &&
                         p1.connected && p2_input.connected) {
                         publish(token, Status::Adding);
-                        p2.start(frame.players[2].reserved, frame.players[3].reserved);
+                        if (prototype_ready) p2.start(frame.players[2].reserved, frame.players[3].reserved);
+                        else p2.stop(Status::SpawnFailed);
                     } else {
                         p2.reject_device();
                     }
@@ -567,6 +595,7 @@ extern "C" SHVI_PLUGIN_EXPORT int shvi_plugin_load(const shvi_api* api) {
     std::size_t image_size = 0;
     game_image = static_cast<const std::uint8_t*>(api->game_image(&image_size));
     if (!game_image || image_size != 184995840) return SHVI_E_UNSUPPORTED;
+    game_image_size = image_size;
     wchar_t mode[32]{};
     const auto mode_chars = GetEnvironmentVariableW(L"COOP_SPLITSCREEN_DIAGNOSTIC", mode, DWORD(std::size(mode)));
     if (mode_chars >= std::size(mode)) return SHVI_E_UNSUPPORTED;
@@ -577,13 +606,10 @@ extern "C" SHVI_PLUGIN_EXPORT int shvi_plugin_load(const shvi_api* api) {
         return SHVI_E_NOT_READY;
     }
     const bool diagnostic = coop::experiment != coop::DiagnosticMode::Off;
-    if (!diagnostic && (!SHVI_API_HAS(api, ped_create) || !SHVI_API_HAS(api, world_get_all) ||
-        !coop::ProfileNativesAvailable(api))) {
-        log("split: native inventory or damage API unavailable");
-        return SHVI_E_UNSUPPORTED;
-    }
+    prototype_ready = !diagnostic && SHVI_API_HAS(api, ped_create) && SHVI_API_HAS(api, world_get_all) &&
+        coop::ProfileNativesAvailable(api) && api->native_exists(shvi::sdk::EngineHash("VI_GET_SECONDARY_PLAYER_PED"));
     coop::poll_menu_key = poll_menu_input;
-    if (diagnostic && !coop::ProbeNativesAvailable(api)) return SHVI_E_UNSUPPORTED;
+    if (!coop::ProbeNativesAvailable(api)) return SHVI_E_UNSUPPORTED;
     if (coop::experiment == coop::DiagnosticMode::Actor &&
         (!SHVI_API_HAS(api, ped_create) ||
          !api->native_exists(shvi::sdk::EngineHash("DELETE_PED")) ||
@@ -603,7 +629,8 @@ extern "C" SHVI_PLUGIN_EXPORT int shvi_plugin_load(const shvi_api* api) {
             char message[140];
             std::snprintf(message, sizeof(message), "split: native unavailable: %s", name);
             log(message);
-            return SHVI_E_UNSUPPORTED;
+            prototype_ready = false;
+            break;
         }
     }
     const int result = api->present_register(coop::Present, nullptr);
@@ -616,7 +643,7 @@ extern "C" SHVI_PLUGIN_EXPORT int shvi_plugin_load(const shvi_api* api) {
     if (api->keyboard_register(on_key, nullptr) != SHVI_OK) {
         log("split: using present-time F8 input");
     }
-    if (!diagnostic || coop::uses_viewport(coop::experiment)) {
+    if (diagnostic && coop::uses_viewport(coop::experiment)) {
         const bool viewport = coop::InstallViewport(game_image, image_size);
         const bool installed = viewport &&
             (coop::experiment != coop::DiagnosticMode::SameReset || coop::InstallTemporalReset());

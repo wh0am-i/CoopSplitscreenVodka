@@ -22,6 +22,8 @@ pub const ENVIRONMENT_KEY: &str = "COOP_SPLITSCREEN_VODKA_INPUT";
 const NAME_PREFIX: &str = "Local\\CoopSplitscreenVodka.Input.v4.";
 const MAGIC: u32 = u32::from_le_bytes(*b"CSV4");
 const STALE_AFTER_MS: u64 = 750;
+// V1, players[0].reserved only. The prototype command stays on players[1].
+pub const TEST_P2_ON_STORY: u16 = 0x5032;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(C)]
@@ -420,6 +422,23 @@ mod tests {
                 assert_eq!(menu.selected, 2);
                 assert_eq!(&menu.lines[1][..9], b"P2 device");
                 toggle_menu();
+                for (request, expected) in [(1, TEST_P2_ON_STORY), (2, 0)] {
+                    report(request, 1);
+                    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                    loop {
+                        if read(&mut frame, size_of::<InputFrame>() as u32) != 0
+                            && frame.players[0].reserved == expected { break; }
+                        assert!(std::time::Instant::now() < deadline, "route switch timed out");
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    update();
+                    let p2 = expected != 0;
+                    assert_eq!(axis(pad, 0), if p2 { 0 } else { 1234 });
+                    assert_eq!(axis(pad, 5), if p2 { i16::MAX } else { 0 });
+                    assert_eq!(button(pad, 0), !p2);
+                    assert_eq!(button(pad, 1), p2);
+                }
+                report(5, 4);
             }
             return;
         }
@@ -432,6 +451,8 @@ mod tests {
             .env(ENVIRONMENT_KEY, publisher.name())
             .spawn().unwrap();
         while child.try_wait().unwrap().is_none() {
+            let mut players = players;
+            if publisher.result() == (1, 1) { players[0].reserved = TEST_P2_ON_STORY; }
             publisher.publish(true, players);
             std::thread::sleep(Duration::from_millis(20));
         }

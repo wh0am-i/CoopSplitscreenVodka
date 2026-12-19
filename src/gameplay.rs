@@ -11,7 +11,7 @@ use windows_sys::Win32::System::{
 };
 
 // Series X 1.0.2.1. The gameplay fields and camera anchor are documented
-// by the VODKA v0.7.0 vehicle and first-person FOV implementations.
+// by the VODKA v0.8.1 vehicle and first-person FOV implementations.
 const BUILD_HASH: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 const PE_TIMESTAMP: u32 = 1_794_606_036;
 const IMAGE_SIZE: u32 = 184_995_840;

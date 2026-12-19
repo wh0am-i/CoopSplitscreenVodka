@@ -17,6 +17,7 @@ struct InputFrame {
     std::array<PlayerInput, 4> players;
 };
 static_assert(sizeof(InputFrame) == 72);
+constexpr std::uint16_t test_p2_on_story = 0x5032;
 
 bool ProbeNativesAvailable(const shvi_api* api);
 bool SameActor(shvi_entity_ref a, shvi_entity_ref b);

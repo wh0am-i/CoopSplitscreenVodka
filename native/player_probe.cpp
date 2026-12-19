@@ -11,6 +11,21 @@ namespace coop {
 namespace {
 namespace N = shvi::nativedb;
 bool indexed_player{}, other_protagonist{}, aim_camera{}, camera_coords{}, camera_fov{}, shooting{}, weapon_ready{};
+bool control_pressed{}, free_aim{};
+
+// VODKA 0.8.1 native_actions.rs uses lowercase JOAAT action identifiers.
+constexpr std::uint32_t action_id(const char* name) {
+    std::uint32_t hash = 0;
+    while (*name) {
+        hash += static_cast<unsigned char>(*name++);
+        hash += hash << 10;
+        hash ^= hash >> 6;
+    }
+    hash += hash << 3;
+    hash ^= hash >> 11;
+    return hash + (hash << 15);
+}
+static_assert(action_id("input_jump") == 0xd9d0e1c0);
 
 const char* tri(int value) {
     return value < 0 ? "unknown" : (value ? "yes" : "no");
@@ -43,6 +58,8 @@ bool ProbeNativesAvailable(const shvi_api* api) {
     camera_fov = has("GET_GAMEPLAY_CAM_FOV");
     shooting = has("IS_PED_SHOOTING");
     weapon_ready = has("IS_PED_WEAPON_READY_TO_SHOOT");
+    control_pressed = has("IS_CONTROL_PRESSED");
+    free_aim = has("IS_PLAYER_FREE_AIMING");
     return has("PLAYER_PED_ID") && has("DOES_ENTITY_EXIST") && has("IS_GAMEPLAY_CAM_RENDERING");
 }
 
@@ -67,18 +84,27 @@ void PlayerProbe::sample(const InputFrame& frame, bool fresh, bool menu, shvi_en
     const int shot_p1 = fired(primary, has_p1), shot_p2 = fired(temporary, has_temporary);
     const auto& p1 = frame.players[0];
     const auto& p2 = frame.players[1];
+    const bool testing = fresh && p1.reserved == test_p2_on_story;
+    const auto pressed = [&](std::uint32_t action) {
+        return control_pressed && has_p1 ? int(N::PAD::IS_CONTROL_PRESSED(0, action)) : -1;
+    };
+    const int aim_button = pressed(action_id("input_aim"));
+    const int attack_button = pressed(action_id("input_attack"));
+    const int index = indexed_player && has_p1 ? N::PLAYER::GET_PLAYER_INDEX() : -1;
+    const int aiming = index >= 0 && free_aim ? int(N::PLAYER::IS_PLAYER_FREE_AIMING(index)) : -1;
     const unsigned flags = unsigned(aim == 1) | unsigned(shot_p1 == 1) << 1 |
         unsigned(shot_p2 == 1) << 2 | unsigned(p1.left_trigger > 30) << 3 |
         unsigned(p1.right_trigger > 30) << 4 | unsigned(p2.left_trigger > 30) << 5 |
         unsigned(p2.right_trigger > 30) << 6 | unsigned(menu) << 7 | unsigned(frame.focused != 0) << 8 |
-        unsigned(fresh) << 9 | unsigned(has_p1) << 10 | unsigned(has_temporary) << 11;
+        unsigned(fresh) << 9 | unsigned(has_p1) << 10 | unsigned(has_temporary) << 11 |
+        unsigned(testing) << 12 | unsigned(aim_button == 1) << 13 |
+        unsigned(attack_button == 1) << 14 | unsigned(aiming == 1) << 15;
     if (initialized_ && now < next_report_ && (flags == previous_flags_ || now < next_transition_)) return;
     initialized_ = true;
     previous_flags_ = flags;
     next_report_ = now + 1000;
     next_transition_ = now + 100;
     const auto other = OtherProtagonist();
-    const int index = indexed_player && has_p1 ? N::PLAYER::GET_PLAYER_INDEX() : -1;
     const auto indexed_actor = index >= 0 ? N::PLAYER::GET_PLAYER_PED(index) : shvi_entity_ref{};
     const auto ready = [&](shvi_entity_ref actor, bool valid) {
         return valid && weapon_ready ? int(N::WEAPON::IS_PED_WEAPON_READY_TO_SHOOT(actor)) : -1;
@@ -98,11 +124,12 @@ void PlayerProbe::sample(const InputFrame& frame, bool fresh, bool menu, shvi_en
     shvi::api()->log(line);
     std::snprintf(line, sizeof(line),
         "coop-diag player seq=%u p1=%s local_index=%d index_owner=%s other_story_actor=%s "
-        "temporary_actor=%s p2_coop_route=sample_only aim_action=unknown aim_camera_global=%s "
+        "temporary_actor=%s p2_coop_route=%s aim_action=%s attack_action=%s free_aim=%s aim_camera_global=%s "
         "p1_weapon_ready=%s p1_shooting=%s temporary_weapon_ready=%s temporary_shooting=%s",
         frame.sequence, tri(has_p1), index, SameActor(indexed_actor, primary) ? "p1" :
         SameActor(indexed_actor, temporary) ? "temporary" : SameActor(indexed_actor, other) ? "other_story" : "unknown",
-        tri(other_protagonist ? int(exists(other)) : -1), tri(has_temporary), tri(aim),
+        tri(other_protagonist ? int(exists(other)) : -1), tri(has_temporary),
+        testing ? "story_device" : "sample_only", tri(aim_button), tri(attack_button), tri(aiming), tri(aim),
         tri(ready(primary, has_p1)), tri(shot_p1), tri(ready(temporary, has_temporary)), tri(shot_p2));
     shvi::api()->log(line);
     if (has_p1 && camera_coords && N::CAM::IS_GAMEPLAY_CAM_RENDERING()) {

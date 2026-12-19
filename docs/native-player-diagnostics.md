@@ -1,6 +1,25 @@
 # Native player diagnostics
 
-Use the launcher with `--diagnostic <mode>`. The same invocation with `--check` validates the package without starting the title. F8 lets you select the two devices. Close F8 and release its navigation buttons before the experiment. In free roam, F7 starts and stops the selected experiment. In `routed`, F7 writes an observation marker. Each launch starts with the experiment off. Launching with no arguments uses the existing prototype.
+## Ownership on game build 1794606036 and VODKA 0.8.1
+
+The F8 Story input test selects one device before SDL samples the frame. The second device never gets a separate inventory, save or HUD in this test. No actor is created. The viewport hooks are installed only on first use of the NPC prototype or in the relevant diagnostics. For a clean baseline run the device test before selecting the prototype.
+
+| System | Producer and update | Consumer and selection | Lifetime | Evidence and unknowns |
+|---|---|---|---|---|
+| Physical inputs | Launcher samples each assigned device | SDL exposes one virtual gamepad to GameInput | Session, neutral on focus loss | VODKA 0.8.1 gameinput.rs joins pads through merged before title consumption |
+| Player on foot | Story owns the player | GET_PLAYER_INDEX returns zero. GET_PLAYER_PED resolves that index to the PLAYER_PED_ID owner | Story | Read-only inspection of the title shows a null result for nonzero indices in the indexed resolver. The default sentinel redirects to the same global. No second registration API identified |
+| Camera | Gameplay camera | Global gameplay coordinate and aim camera queries | Story | Only one owner observed in the API. Alternating render poses leaves gameplay ownership unchanged |
+| Aim | PAD action group 0 | IS_PLAYER_FREE_AIMING uses the same indexed resolver | Story | Compare aim_action, attack_action, free_aim, aim_camera_global and p1_shooting. A pressed action alone does not establish aim |
+| Weapon | Game inventory | Ready and shooting queries use the actor | Story | A ped accepting weapons does not establish a player inventory |
+| Seats and prompts | Title interaction system | Selection and context unknown | Unknown | NPC tasks bypass the interaction path |
+| Radar and wheel | Title HUD | Independent owner and viewport selection unknown | Unknown | No native second HUD registered |
+| Save | Story | Active protagonist | Title session | The optional prototype sidecar has no role in the device test |
+
+VI_GET_SECONDARY_PLAYER_PED follows a separate story manager. Never assign or release that character. Route C remains in effect until the host or SDK exposes a second initialized gameplay context or isolated per-owner consumers. A useful next trace would pair the input action update with the gameplay camera and HUD context selected by the same simulation tick. A second SDL device by itself would still be merged.
+
+## Isolation modes
+
+Use the launcher with `--diagnostic <mode>`. The same invocation with `--check` validates the package without starting the title. F8 lets you select the two devices. Close F8 and release its navigation buttons before the experiment. In free roam, F7 starts and stops the selected experiment. In `routed`, F7 writes an observation marker. Each launch starts with the experiment off. Launching with no arguments opens a single Story session. The NPC split requires explicit selection in F8.
 
 | Mode | What F7 changes |
 |---|---|

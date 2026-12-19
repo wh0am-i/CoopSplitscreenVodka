@@ -1,18 +1,16 @@
 # CoopSplitscreenVodka
 
-Projeto independente de multiplayer local em tela dividida para GTA VI no VODKA. O protótipo experimental de dois jogadores usa o executável original do VODKA 0.7.0 e o ScriptHook VI v0.5.0.
+Projeto experimental de multiplayer local para GTA VI com VODKA 0.8.1 e ScriptHook VI v0.5.0. A versão atual permite testar cada dispositivo no único jogador da História. O protótipo de tela dividida ainda usa um NPC.
 
 ## Launcher
 
-Na primeira execução, `Play-CoopSplitscreenVodka.bat` pede apenas a pasta do VODKA e a pasta do jogo. Depois de salvar, continua a mesma execução. Nas próximas, usa e exibe os caminhos salvos sem perguntar novamente. Para alterar as duas pastas explicitamente, execute `Play-CoopSplitscreenVodka.bat --setup`.
+O BAT lê o perfil do launcher oficial, incluindo executável, jogo, shaders, cache, dados e opções de vídeo. Use `Play-CoopSplitscreenVodka.bat --setup` para indicar uma instalação portátil. As antigas opções locais de jogo e de cache ficam ignoradas. O Coop valida o identificador da build antes de iniciar e registra a versão e os caminhos em `runtime/logs`. Confira a configuração sem iniciar o jogo com `Play-CoopSplitscreenVodka.bat --check`.
 
-As escolhas ficam em `runtime/paths.local.json`, ignorado pelo Git. O launcher aproveita as configurações locais existentes da mesma instalação do VODKA, incluindo cache, dados e opções gráficas. Quando essas pastas não estão configuradas, procura o cache e os dados nos locais padrão do VODKA. Cada execução escreve um log em `runtime/logs`.
+## Teste nativo em uma tela
 
-Use `Play-CoopSplitscreenVodka.bat --check` para conferir executável, argumentos, cache, DLL e ScriptHook sem abrir o jogo. O BAT sem argumentos carrega o protótipo horizontal, mas inicia sem P2. O log deve indicar `Mod CoopSplitscreenVodka-<build> loaded`.
+Em exploração livre, abra **F8**. Escolha dois dispositivos diferentes e confirme **Test P2 on Story player**. Feche o menu e solte os botões. O dispositivo de P2 controla o protagonista atual da História e usa a mira, o inventário, a interface e as interações desse personagem. As ações têm efeito sobre o mesmo save. Para devolver o controle, selecione **Return Story controls to P1**. Esse teste usa uma entrada por vez. A seleção dura apenas na sessão.
 
-No Modo História, pressione **F8** para abrir o menu do cooperativo dentro da imagem do jogo. Use as setas ou o direcional para navegar e Enter ou A para confirmar. Cada jogador pode usar teclado/mouse ou um dos quatro slots XInput. O menu lista os dispositivos conectados e impede atribuir o mesmo dispositivo aos dois jogadores. As escolhas ficam em `runtime/controllers.local.json`, ignorado pelo Git.
-
-O adaptador apresenta apenas a entrada do P1 ao VODKA. O módulo de história recebe a entrada do P2 separadamente. Controles que o Windows expõe apenas por HID ou SDL precisam aparecer como XInput para serem usados nesta build.
+O adaptador fornece um controle virtual ao VODKA. Teclado e mouse seguem o mapeamento de controle do Coop, com o botão direito para mirar, o esquerdo para disparar e Q para LB. O menu salva as atribuições dos dispositivos em `runtime/controllers.local.json`. Consulte a [análise da entrada e do jogador local](docs/native-player-diagnostics.md).
 
 ## Compilação
 
@@ -31,33 +29,29 @@ Play-CoopSplitscreenVodka.bat
 runtime/
   coop-splitscreen-vodka-launcher.exe
   host-input/SDL3.dll
-  split/<build>/CoopSplitscreenVodka-<build>.dll
-  split/<build>/ScriptHookVI.dll
-  split/<build>/shvi/ (veja docs/split-prototype.md)
+  split/active/CoopSplitscreenVodka-<build>.dll
+  split/active/ScriptHookVI.dll
+  split/active/shvi/ (veja docs/split-prototype.md)
 ```
 
-O Cargo gera o executável e `coop_splitscreen_vodka.dll` em `target/release`. Copie a DLL com os dois nomes indicados. O diretório `host-input` permanece estável entre builds para evitar variar o caminho do backend na identidade do cache.
+O Cargo gera o executável e `coop_splitscreen_vodka.dll` em `target/release`. Copie a DLL com os dois nomes indicados. Mantenha apenas uma build em `split/active`. Os caminhos de `host-input` e `split/active` são estáveis para [preservar o manifesto de pipelines](docs/pipeline-cache.md).
 
 ## Protótipo horizontal
 
 1. Abra o BAT, entre no Modo História e vá a uma área aberta de exploração livre.
-2. Abra **F8**, escolha o dispositivo de cada jogador e selecione **Add player 2**. O menu mostra a criação do P2, a preparação das câmeras e o estado da composição.
+2. Abra **F8**, escolha o dispositivo de cada jogador e na terceira linha use a seta direita para escolher **Split prototype (NPC)** e confirme. O menu mostra a criação do P2, a preparação das câmeras e o estado da composição.
 3. Feche o menu. A metade superior usa a câmera do P1 e a inferior segue o personagem recém-criado. Use WASD e mouse ou setas no teclado, ou os analógicos no controle.
 4. Abra **F8** e selecione **Remove player 2** para voltar à visão única e liberar as atribuições para edição.
 
 O modo experimental desativa geração de quadros. As duas metades usam capturas de quadros alternados e podem mostrar instantes diferentes. Veja o [funcionamento do módulo nativo e as limitações atuais](docs/split-prototype.md).
 
-## Progresso do P2
+## Progresso do NPC no protótipo
 
 No F8, selecione em **P2 save slot** o slot que você carregou no Modo História, depois adicione o P2. O menu seleciona automaticamente quando existe um único slot compatível. **Temporary** inicia uma sessão sem gravação. **P2 appearance** permite carregar o visual salvo ou escolher um dos dois visuais.
 
 Com o P2 ativo, salve no mesmo slot e retorne à exploração livre. Cada versão confirmada pelo VODKA recebe um arquivo de progresso do mod ao lado dos dados do título. Ele guarda a carteira, o visual escolhido, as armas do catálogo do mod, a arma selecionada e a munição do P2. O save nativo continua pertencendo ao Modo História do P1.
 
-O fogo amigo fica habilitado durante a sessão. Para o P2, pule com Espaço ou A e use F ou Y para entrar num assento livre de um veículo próximo e sair dele. A direção de veículos pelo P2 segue pendente. Mire com o gatilho esquerdo ou botão direito do mouse e dispare com o gatilho direito ou botão esquerdo. Use LB no controle ou E no teclado para alternar entre as armas disponíveis. A restauração cobre os presets e o catálogo atual do mod. Compras, roupas por peça e inventários de missão do Modo História ainda exigem integração própria.
-
-## Próximos marcos
-
-O P1 mantém a identidade usada pelo Modo História. O próximo marco é validar os dois jogadores dentro do jogo e identificar onde a engine prepara a cena para emparelhar as duas vistas na mesma atualização do mundo. Veja o [mapa da integração](docs/runtime.md).
+O protótipo tem limitações conhecidas de mira, HUD e estabilidade visual. As câmeras alternadas compartilham o processamento temporal. O jogo ainda precisa de um segundo contexto de ações, câmera e interface para que o segundo jogador seja independente.
 
 ## Créditos
 

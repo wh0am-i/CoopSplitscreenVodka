@@ -205,7 +205,7 @@ void apply(void* owner, const CameraInput* input) {
 }
 
 std::uint32_t WINAPI dispatch(void** context, const std::uint8_t* description) {
-    // VODKA 0.7's Scarlett FidelityFX upscale dispatch. All three
+    // VODKA 0.8.1's Scarlett FidelityFX upscale dispatch. All three
     // backends consume the reset flag from the same descriptor.
     constexpr std::uint64_t upscale = 0x00010001;
     constexpr std::size_t reset = 0x198;

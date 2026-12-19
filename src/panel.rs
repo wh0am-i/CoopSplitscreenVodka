@@ -400,10 +400,12 @@ fn panel_loop(
         }
         let mouse = keyboard::take_mouse();
         let pads = *pads.lock().unwrap();
+        let was_testing = menu.testing_p2;
         menu.connected = pads.map(|pad| pad.connected != 0);
         if target.is_some() { menu.assign_defaults(); }
         menu.routed = publisher.route_ready();
         menu.observe(publisher.result());
+        menu.check_route();
         let pad_buttons = pads.iter().fold(0, |held, pad| held | pad.buttons);
         let nav = [
             (VK_UP, XINPUT_GAMEPAD_DPAD_UP), (VK_DOWN, XINPUT_GAMEPAD_DPAD_DOWN),
@@ -431,8 +433,10 @@ fn panel_loop(
             else {
                 if pressed[0] { menu.move_row(-1); }
                 if pressed[1] { menu.move_row(1); }
-                if pressed[2] { menu.change(-1, &saves); }
-                if pressed[3] { menu.change(1, &saves); }
+                if !diagnostic || menu.row < 2 {
+                    if pressed[2] { menu.change(-1, &saves); }
+                    if pressed[3] { menu.change(1, &saves); }
+                }
                 if pressed[4] && (!diagnostic || menu.row < 2) { menu.activate(&saves); }
             }
             if previous != menu.slots || previous_command != menu.command {
@@ -445,8 +449,9 @@ fn panel_loop(
         if menu_was_open != menu.open {
             log(output, format_args!("in-game menu {}", if menu.open { "opened" } else { "closed" }));
         }
-        if menu_was_open && !menu.open { suppress_until_release = true; }
-        if nav.iter().all(|key| *key == Some(false)) { suppress_until_release = false; }
+        if was_testing != menu.testing_p2 {
+            log(output, format_args!("Story input device: P{} (one local player)", if menu.testing_p2 { 2 } else { 1 }));
+        }
         let mut players = menu.slots.map(|slot| {
             match slot {
                 KEYBOARD if target.is_some() => keyboard::sample(mouse),
@@ -455,17 +460,28 @@ fn panel_loop(
             }
         });
         let raw = [players[0], players[1]];
+        if was_testing != menu.testing_p2 || (menu_was_open && !menu.open) {
+            suppress_until_release = true;
+        } else if nav.iter().all(|key| *key == Some(false)) {
+            let selected = raw[usize::from(menu.testing_p2)];
+            if selected.buttons == 0 && selected.left_trigger <= 30 && selected.right_trigger <= 30 {
+                suppress_until_release = false;
+            }
+        }
         let blocked = menu.open || menu_was_open || suppress_until_release;
         if blocked {
             players = players.map(|input| PlayerInput {
                 slot: input.slot, connected: input.connected, ..Default::default()
             });
         }
+        if menu.testing_p2 {
+            players[0].reserved = coop_splitscreen_vodka::input_bridge::TEST_P2_ON_STORY;
+        }
         players[1].reserved = menu.command;
         players[2].reserved = menu.story_slot;
         players[3].reserved = menu.appearance;
         let frame = publisher.publish(target.is_some(), players);
-        if diagnostic {
+        if diagnostic || menu.testing_p2 {
             let held = raw.map(|p| (p.slot, p.connected, p.left_trigger > 30, p.right_trigger > 30));
             let state = (held, blocked, target.is_some(), publisher.route_ready());
             if last_trigger_state != Some(state) || now >= next_input_report {
