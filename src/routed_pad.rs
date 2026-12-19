@@ -3,7 +3,7 @@
 //! Narrow adapter for the VODKA 0.7.0 SDL gamepad backend. The launcher
 //! directs that backend here so it sees one virtual pad fed only by P1.
 use crate::{input_bridge::{ENVIRONMENT_KEY, PlayerInput, Reply}, mapped_inputs};
-use std::{cell::Cell, ffi::{c_char, c_void}, ptr, sync::OnceLock};
+use std::{cell::Cell, ffi::{c_char, c_void}, ptr, sync::{OnceLock, atomic::{AtomicU64, Ordering}}};
 
 const PAD: u32 = 1;
 thread_local! {
@@ -11,6 +11,14 @@ thread_local! {
         slot: 0, connected: 0, left_trigger: 0, right_trigger: 0, buttons: 0,
         left_x: 0, left_y: 0, right_x: 0, right_y: 0, reserved: 0,
     }) };
+    static SEQUENCE: Cell<u32> = const { Cell::new(0) };
+}
+
+static TRIGGER_READS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+#[unsafe(no_mangle)]
+extern "C" fn coop_splitscreen_vodka_read_sdl_trigger_v1(index: u32) -> u64 {
+    TRIGGER_READS.get(index as usize).map_or(0, |sample| sample.load(Ordering::Relaxed))
 }
 
 fn handle() -> *mut c_void { ptr::dangling_mut() }
@@ -76,7 +84,9 @@ extern "C" fn SDL_SetJoystickEventsEnabled(_: bool) {}
 extern "C" fn SDL_SetGamepadEventsEnabled(_: bool) {}
 #[unsafe(no_mangle)]
 extern "C" fn SDL_UpdateGamepads() {
-    CURRENT.set(mapped_inputs().filter(|frame| frame.focused != 0)
+    let frame = mapped_inputs();
+    SEQUENCE.set(frame.map_or(0, |frame| frame.sequence));
+    CURRENT.set(frame.filter(|frame| frame.focused != 0)
         .map_or_else(PlayerInput::default, |frame| frame.players[0]));
 }
 #[unsafe(no_mangle)]
@@ -105,7 +115,17 @@ extern "C" fn SDL_GetGamepadButton(pad: *mut c_void, number: i32) -> bool {
 }
 #[unsafe(no_mangle)]
 extern "C" fn SDL_GetGamepadAxis(pad: *mut c_void, number: i32) -> i16 {
-    if pad == handle() { axis(CURRENT.get(), number) } else { 0 }
+    if pad != handle() { return 0; }
+    let state = CURRENT.get();
+    if let 4 | 5 = number {
+        static DIAGNOSTIC: OnceLock<bool> = OnceLock::new();
+        if *DIAGNOSTIC.get_or_init(|| std::env::var_os("COOP_SPLITSCREEN_DIAGNOSTIC").is_some()) {
+            let trigger = if number == 4 { state.left_trigger } else { state.right_trigger };
+            let sample = (u64::from(SEQUENCE.get()) << 32) | 0x100 | u64::from(trigger);
+            TRIGGER_READS[(number - 4) as usize].store(sample, Ordering::Relaxed);
+        }
+    }
+    axis(state, number)
 }
 #[unsafe(no_mangle)]
 extern "C" fn SDL_RumbleGamepad(_: *mut c_void, _: u16, _: u16, _: u32) -> bool { false }

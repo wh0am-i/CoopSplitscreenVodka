@@ -2,6 +2,7 @@
 #pragma once
 
 #include "dual_view.hpp"
+#include "diagnostic_mode.hpp"
 #include <cstddef>
 
 namespace coop {
@@ -20,5 +21,5 @@ inline ViewPose orbit_pose(const Orbit& orbit, Point focus, bool aiming = false)
 
 bool InstallViewport(const std::uint8_t* image, std::size_t size);
 bool InstallTemporalReset();
-void RequestViewport(std::uint64_t ticket, const ViewPose& pose = {});
+void RequestViewport(std::uint64_t ticket, const ViewPose& pose = {}, PoseChange change = PoseChange::Replace);
 }

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "viewport_camera.hpp"
+#include "frame_trace.hpp"
 #include "story_state.hpp"
 
 #include <windows.h>
@@ -44,8 +45,8 @@ void (*prepare_scene)(const EnginePose*, float, float, const Lane*){};
 void (*build_frustum)(void*, const Frustum*, const Lane*, const Lane*, const Lane*, const Lane*){};
 void (*apply_view)(void*, const CameraInput*){};
 
-struct Request { std::uint64_t ticket; ViewPose pose; };
-struct Frame { Request request; bool scene, frustum, applied; };
+struct Request { std::uint64_t ticket; ViewPose pose; PoseChange change; };
+struct Frame { Request request; bool scene, frustum, applied; ViewObservation observation; };
 SRWLOCK request_lock = SRWLOCK_INIT;
 Request request{};
 thread_local Frame* drawing = nullptr;
@@ -72,6 +73,33 @@ void pose_into(EnginePose& target, const ViewPose& pose) {
     target.position.z = pose.eye.z;
 }
 
+Point rotate(Point p) { return {-p.y, p.x, p.z}; }
+
+ViewPose read_pose(const EnginePose& pose) {
+    const auto axis = [&](unsigned i) {
+        return Point{pose.axes[i][0], pose.axes[i][1], pose.axes[i][2]};
+    };
+    const auto& pos = pose.position;
+    return {{pos.x + 32.0f * pos.sector_x, pos.y + 32.0f * pos.sector_y, pos.z}, axis(0), axis(1), axis(2)};
+}
+
+PoseChange change_for(const Request& request) {
+    return (request.ticket & 1) ? request.change : PoseChange::None;
+}
+
+void change_pose(EnginePose& pose, const Request& request) {
+    const auto change = change_for(request);
+    if (change == PoseChange::None) return;
+    auto next = change == PoseChange::Replace ? request.pose : read_pose(pose);
+    if (change == PoseChange::Turn) {
+        next.right = rotate(next.right);
+        next.forward = rotate(next.forward);
+        next.up = rotate(next.up);
+    }
+    if (change == PoseChange::Offset) next.eye.x += 12.0f;
+    pose_into(pose, next);
+}
+
 void build() {
     Frame frame{};
     AcquireSRWLockShared(&request_lock);
@@ -85,11 +113,16 @@ void build() {
     if (!frame.request.ticket) return;
     AcquireSRWLockShared(&request_lock);
     if (request.ticket == frame.request.ticket) {
-        viewport_passes.store(unsigned(frame.scene) | (unsigned(frame.frustum) << 1) |
-            (unsigned(frame.applied) << 2), std::memory_order_relaxed);
+        frame.observation.passes = unsigned(frame.scene) | (unsigned(frame.frustum) << 1) |
+            (unsigned(frame.applied) << 2);
+        viewport_passes.store(frame.observation.passes, std::memory_order_relaxed);
         // Capture only frames that ran the main view through both its
         // scene setup and culling, and published that same pose.
         confirmed.store((frame.scene && frame.frustum && frame.applied) ? request.ticket : 0);
+        if (uses_viewport(experiment)) {
+            frame.observation.ticket = request.ticket;
+            ObserveView(frame.observation);
+        }
     }
     ReleaseSRWLockShared(&request_lock);
 }
@@ -100,12 +133,13 @@ void prepare(const EnginePose* pose, float fov, float scale, const Lane* focus) 
         return;
     }
     drawing->scene = true;
-    if (!(drawing->request.ticket & 1)) {
+    drawing->observation.scene_fov = fov;
+    if (change_for(drawing->request) == PoseChange::None) {
         prepare_scene(pose, fov, scale, focus);
         return;
     }
     auto copy = *pose;
-    pose_into(copy, drawing->request.pose);
+    change_pose(copy, drawing->request);
     prepare_scene(&copy, fov, scale, focus);
 }
 
@@ -116,16 +150,25 @@ void frustum(void* output, const Frustum* input, const Lane* horizontal,
         return;
     }
     drawing->frustum = true;
-    if (!(drawing->request.ticket & 1)) {
+    const auto change = change_for(drawing->request);
+    if (change == PoseChange::None) {
         build_frustum(output, input, horizontal, vertical, plane, options);
         return;
     }
     auto copy = *input;
     const auto& pose = drawing->request.pose;
-    xyz(copy.right.values, pose.right);
-    xyz(copy.up.values, pose.up);
-    xyz(copy.backward.values, pose.forward * -1.0f);
-    xyz(copy.origin.values, pose.eye);
+    if (change == PoseChange::Replace) {
+        xyz(copy.right.values, pose.right);
+        xyz(copy.up.values, pose.up);
+        xyz(copy.backward.values, pose.forward * -1.0f);
+        xyz(copy.origin.values, pose.eye);
+    } else if (change == PoseChange::Offset) {
+        copy.origin.values[0] += 12.0f;
+    } else {
+        for (auto* lane : {&copy.right, &copy.up, &copy.backward}) {
+            xyz(lane->values, rotate({lane->values[0], lane->values[1], lane->values[2]}));
+        }
+    }
     build_frustum(output, &copy, horizontal, vertical, plane, options);
 }
 
@@ -142,12 +185,22 @@ void apply(void* owner, const CameraInput* input) {
     }
     drawing->applied = true;
     rendered_view.store(drawing->request.ticket & 1 ? RenderView::P2 : RenderView::P1);
-    if (!(drawing->request.ticket & 1)) {
+    if (change_for(drawing->request) == PoseChange::None) {
+        if (uses_viewport(experiment)) {
+            const auto pose = read_pose(input->pose);
+            drawing->observation.eye = pose.eye;
+            drawing->observation.forward = pose.forward;
+        }
         apply_view(owner, input);
         return;
     }
     auto copy = *input;
-    pose_into(copy.pose, drawing->request.pose);
+    change_pose(copy.pose, drawing->request);
+    if (uses_viewport(experiment)) {
+        const auto pose = read_pose(copy.pose);
+        drawing->observation.eye = pose.eye;
+        drawing->observation.forward = pose.forward;
+    }
     apply_view(owner, &copy);
 }
 
@@ -160,7 +213,10 @@ std::uint32_t WINAPI dispatch(void** context, const std::uint8_t* description) {
     if (description) std::memcpy(&kind, description, sizeof(kind));
     if (kind != upscale || !context) return dispatch_upscaler(context, description);
     const auto view = rendered_view.load();
-    if (!history_cut(upscaled_view.exchange(view), view) || description[reset]) {
+    const bool incoming = description[reset] != 0;
+    const bool inject = history_cut(upscaled_view.exchange(view), view) && !incoming;
+    if (experiment == DiagnosticMode::SameReset) ObserveReset(incoming, inject);
+    if (!inject) {
         return dispatch_upscaler(context, description);
     }
     alignas(8) std::uint8_t copy[0x1b0];
@@ -240,11 +296,11 @@ bool InstallTemporalReset() {
     return installed;
 }
 
-void RequestViewport(std::uint64_t ticket, const ViewPose& pose) {
-    if ((ticket & 1) && !(std::abs(pose.eye.x) < 1000000.0f &&
+void RequestViewport(std::uint64_t ticket, const ViewPose& pose, PoseChange change) {
+    if (change == PoseChange::Replace && (ticket & 1) && !(std::abs(pose.eye.x) < 1000000.0f &&
         std::abs(pose.eye.y) < 1000000.0f && std::isfinite(pose.eye.z))) ticket = 0;
     AcquireSRWLockExclusive(&request_lock);
-    request = {ticket, pose};
+    request = {ticket, pose, change};
     confirmed.store(0);
     viewport_passes.store(0, std::memory_order_relaxed);
     ReleaseSRWLockExclusive(&request_lock);

@@ -2,6 +2,7 @@
 #include "dual_view.hpp"
 #include "menu_bitmap.hpp"
 #include "story_state.hpp"
+#include "frame_trace.hpp"
 
 #include <windows.h>
 #include <d3d12.h>
@@ -198,7 +199,7 @@ public:
         return true;
     }
 
-    bool compose(ID3D12GraphicsCommandList& list) {
+    bool compose(ID3D12GraphicsCommandList& list, bool legacy_hud = true) {
         if (!views_[0].fresh || !views_[1].fresh) return false;
         const auto w = static_cast<UINT>(dimensions_.Width);
         const auto h = dimensions_.Height;
@@ -208,16 +209,16 @@ public:
             const auto slice = horizontal(h, side);
             const float scale = float(slice.height) / float(h);
             Layout layout{0, (1 - scale) * 0.5f, 1, scale};
-            if (side == 0 && views_[0].wheel) {
+            if (side == 0 && views_[0].wheel && legacy_hud) {
                 layout = {(1 - 1 / scale) * 0.5f, 0, 1 / scale, 1, 0, 0, 8};
-            } else if (side == 1) {
+            } else if (side == 1 && legacy_hud) {
                 layout.effects = wheel ? 2u : 4u | (p2_aiming.load() ? 1u : 0u);
                 layout.data = wheel ? wheel : p2_radar.load();
             }
             draw(list, side, {0, LONG(slice.top), LONG(w), LONG(slice.top + slice.height)},
                  layout);
         }
-        if (!views_[0].wheel) {
+        if (!views_[0].wheel && legacy_hud) {
             // Restore the native lower-left radar and its blips from P1's
             // uncropped frame. Leave P2's HUD to the independent overlay.
             const LONG margin = std::max(1L, LONG(h * 0.013f));
@@ -358,27 +359,42 @@ void Present(const shvi_present_info* info, void*) {
     static CaptureGate gate;
     static IDXGISwapChain3* observed_chain{};
     static std::uint64_t observed_session{};
+    static std::array<PresentationSample, 2> copies{};
     static bool reported{}, active{}, menu_drawn{};
     if (!info || !info->swap_chain || !info->device || !info->command_list || info->height < 2) return;
-    presents.fetch_add(1, std::memory_order_relaxed);
+    const auto present_id = presents.fetch_add(1, std::memory_order_relaxed) + 1;
     if (poll_menu_key) poll_menu_key();
     MenuFrame menu{};
     const bool menu_open = read_menu && read_menu(&menu, sizeof(menu)) && menu.selected != 0;
-    const bool want_split = display.load() && GetTickCount64() - heartbeat.load() <= 750;
+    const bool diagnostic_mode_active = experiment != DiagnosticMode::Off;
+    const auto now = GetTickCount64();
+    const auto beat = heartbeat.load();
+    const bool want_view = display.load() && beat && (now < beat || now - beat <= 750);
+    const bool want_split = want_view && (!diagnostic_mode_active || draws_split(experiment));
     if (!want_split) {
         composed.store(false);
         if (active) { gate.reset(); compositor.clear(); active = false; }
     }
     if (!menu_open) menu_drawn = false;
-    if (!want_split && !menu_open) return;
     const auto session_tag = session.load();
     if (session_tag != observed_session) {
         observed_session = session_tag;
         gate.reset();
+        copies = {};
         compositor.clear();
         reported = false;
         composed.store(false);
     }
+
+    const auto ticket = confirmed.load();
+    if (diagnostic_mode_active && !want_split) {
+        if (want_view && uses_viewport(experiment) && gate.ready(ticket) && confirmed.load() == ticket) {
+            gate.captured();
+            captured.store(ticket);
+        }
+        ObservePresent({session_tag, present_id, ticket, {}, info->width, info->height, 0, false});
+    }
+    if (!want_split && !menu_open) return;
 
     auto* chain = static_cast<IDXGISwapChain3*>(info->swap_chain);
     auto* device = static_cast<ID3D12Device*>(info->device);
@@ -397,18 +413,33 @@ void Present(const shvi_present_info* info, void*) {
         compositor = std::move(next);
         observed_chain = chain;
         gate.require_another_frame();
+        copies = {};
     }
     if (want_split) {
         active = true;
-        const auto ticket = confirmed.load();
-        const bool wheel = p1_weapon_wheel.load();
-        if (gate.ready(ticket) && confirmed.load() == ticket && (!(ticket & 1) || !wheel) &&
+        const bool wheel = !diagnostic_mode_active && p1_weapon_wheel.load();
+        const PresentationSample sample{session_tag, present_id, now};
+        if (experiment == DiagnosticMode::Duplicate) {
+            for (unsigned side = 0; side < 2; ++side) {
+                if (!compositor.capture(list, back.Get(), side)) {
+                    compositor.clear();
+                    copies = {};
+                    break;
+                }
+                copies[side] = sample;
+            }
+        } else if (gate.ready(ticket) && confirmed.load() == ticket && (!(ticket & 1) || !wheel) &&
             compositor.capture(list, back.Get(), static_cast<unsigned>(ticket & 1), wheel)) {
             gate.captured();
+            copies[ticket & 1] = sample;
             captured.store(ticket);
         }
-        const bool drew = compositor.compose(list);
+        const bool drew = compositor.compose(list, !diagnostic_mode_active);
         composed.store(drew);
+        if (diagnostic_mode_active) {
+            ObservePresent({session_tag, present_id, ticket, copies, info->width, info->height,
+                static_cast<unsigned>(desc.Format), drew});
+        }
         if (drew && !reported) {
             diagnostic("split: horizontal output has independent P1 and P2 captures");
             reported = true;

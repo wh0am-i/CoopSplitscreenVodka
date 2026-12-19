@@ -247,16 +247,40 @@ fn apply_options(command: &mut Command, options: &Value) {
     );
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Play,
+    Check,
+    Setup,
+}
+
+const DIAGNOSTICS: &[&str] = &[
+    "routed", "actor", "duplicate", "same", "same-reset", "turn", "offset", "offset-split",
+];
+
+fn parse_args(args: &[std::ffi::OsString]) -> io::Result<(Mode, Option<&str>)> {
+    match args {
+        [] => Ok((Mode::Play, None)),
+        [flag] if flag == "--split" => Ok((Mode::Play, None)),
+        [flag] if flag == "--check" => Ok((Mode::Check, None)),
+        [flag] if flag == "--setup" => Ok((Mode::Setup, None)),
+        [flag, check] if flag == "--split" && check == "--check" => Ok((Mode::Check, None)),
+        [flag, name, rest @ ..] if flag == "--diagnostic" => {
+            let name = name.to_str().filter(|name| DIAGNOSTICS.contains(name))
+                .ok_or_else(|| invalid(format!("Diagnostic modes: {}", DIAGNOSTICS.join(", "))))?;
+            match rest {
+                [] => Ok((Mode::Play, Some(name))),
+                [check] if check == "--check" => Ok((Mode::Check, Some(name))),
+                _ => Err(invalid("Use --diagnostic <mode> [--check].")),
+            }
+        }
+        _ => Err(invalid("Usage: Play-CoopSplitscreenVodka.bat [--check | --setup | --diagnostic <mode> [--check]]")),
+    }
+}
+
 fn run() -> io::Result<ExitCode> {
-    enum Mode { Play, Check, Setup }
-    let mode = match env::args_os().skip(1).collect::<Vec<_>>().as_slice() {
-        [] => Mode::Play,
-        [flag] if flag == "--split" => Mode::Play, // Legacy alias.
-        [flag] if flag == "--check" => Mode::Check,
-        [flag] if flag == "--setup" => Mode::Setup,
-        [flag, check] if flag == "--split" && check == "--check" => Mode::Check,
-        _ => return Err(invalid("Usage: Play-CoopSplitscreenVodka.bat [--check | --setup]")),
-    };
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    let (mode, diagnostic) = parse_args(&args)?;
     let executable = env::current_exe()?;
     let runtime = executable.parent().expect("launcher executable directory");
     let config = setup::load(runtime);
@@ -275,7 +299,12 @@ fn run() -> io::Result<ExitCode> {
         eprintln!("Ignoring invalid local controller settings: {error}");
         controllers::DEFAULT_SLOTS
     });
-    let command = launch.command()?;
+    let mut command = launch.command()?;
+    command.env_remove("COOP_SPLITSCREEN_DIAGNOSTIC");
+    if let Some(name) = diagnostic {
+        command.env("COOP_SPLITSCREEN_DIAGNOSTIC", name);
+        println!("Diagnostic mode: {name} (F7 toggles the selected experiment)");
+    }
     println!("CoopSplitscreenVodka {BUILD_ID}");
     println!("VODKA folder: {}", launch.exe.parent().expect("validated executable").display());
     println!("Game folder: {}", launch.game_exe.parent().expect("validated game executable").display());
@@ -325,6 +354,22 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn diagnostic_modes_are_explicit_and_support_preflight() {
+        let parse = |args: &[&str]| {
+            let args: Vec<_> = args.iter().map(std::ffi::OsString::from).collect();
+            parse_args(&args).map(|(mode, name)| (mode, name.map(str::to_owned)))
+        };
+        assert_eq!(parse(&[]).unwrap(), (Mode::Play, None));
+        assert_eq!(parse(&["--split", "--check"]).unwrap(), (Mode::Check, None));
+        for name in DIAGNOSTICS {
+            assert_eq!(parse(&["--diagnostic", name, "--check"]).unwrap(),
+                (Mode::Check, Some((*name).to_owned())));
+        }
+        assert!(parse(&["--diagnostic", "typo"]).is_err());
+        assert!(parse(&["--diagnostic", "actor", "extra"]).is_err());
+    }
 
     #[test]
     fn console_is_limited_to_vodka_presets() {

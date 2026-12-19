@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "dual_view.hpp"
+#include "frame_trace.hpp"
+#include "player_probe.hpp"
 #include "player_profile.hpp"
 #include "story_state.hpp"
 #include "viewport_camera.hpp"
@@ -16,17 +18,8 @@ namespace N = shvi::nativedb;
 using N::Vec3;
 
 // The Rust module publishes input and accepts one result for each menu request.
-struct PlayerInput {
-    std::uint8_t slot, connected, left_trigger, right_trigger;
-    std::uint16_t buttons;
-    std::int16_t left_x, left_y, right_x, right_y;
-    std::uint16_t reserved;
-};
-struct InputFrame {
-    std::uint32_t sequence, focused;
-    std::array<PlayerInput, 4> players;
-};
-static_assert(sizeof(InputFrame) == 72);
+using coop::PlayerInput;
+using coop::InputFrame;
 using ReadInputs = int (*)(InputFrame*, std::uint32_t);
 using ReportStatus = void (*)(std::uint16_t, std::uint16_t);
 using ToggleMenu = void (*)();
@@ -72,7 +65,8 @@ bool find_input_module() {
     report_status = reinterpret_cast<ReportStatus>(GetProcAddress(module, "coop_splitscreen_vodka_report_story_v1"));
     coop::read_menu = reinterpret_cast<coop::ReadMenu>(GetProcAddress(module, "coop_splitscreen_vodka_read_menu_v1"));
     toggle_menu = reinterpret_cast<ToggleMenu>(GetProcAddress(module, "coop_splitscreen_vodka_toggle_menu_v1"));
-    return read_inputs && report_status && coop::read_menu && toggle_menu && coop::RegisterProfileApi(module);
+    return read_inputs && report_status && coop::read_menu && toggle_menu &&
+        (coop::experiment != coop::DiagnosticMode::Off || coop::RegisterProfileApi(module));
 }
 
 void menu_press() {
@@ -441,6 +435,117 @@ void script(void*) {
         publish(last_command, p2.status());
     }
 }
+
+void diagnostic_script(void*) {
+    using namespace coop;
+    PlayerProbe probe;
+    ViewDeadline deadline;
+    std::uint64_t ticket{}, serial{}, next_render_log{};
+    shvi_entity_ref temporary{};
+    bool enabled = false, key_held = true;
+    const auto stop = [&] {
+        if (!enabled) return;
+        enabled = false;
+        display.store(false);
+        composed.store(false);
+        RequestViewport(0);
+        session.fetch_add(1);
+        log("coop-diag experiment off");
+    };
+    const auto request = [&](bool second, std::uint64_t now) {
+        ticket = (++serial << 1) | std::uint64_t(second);
+        deadline.begin(now, presents.load());
+        RequestViewport(ticket, {}, diagnostic_pose(experiment));
+    };
+    report_status(0, static_cast<std::uint16_t>(Status::Idle));
+    log("coop-diag input observation enabled; F7 toggles the experiment in free roam");
+    for (;;) {
+        shvi::wait(0);
+        InputFrame frame{};
+        const bool fresh = read_inputs(&frame, sizeof(frame)) != 0;
+        MenuFrame menu{};
+        const bool menu_open = read_menu(&menu, sizeof(menu)) && menu.selected;
+        const bool accepts_key = fresh && frame.focused && !menu_open;
+        const bool key = accepts_key && GetAsyncKeyState(VK_F7) < 0;
+        const bool toggle = key && !key_held;
+        key_held = key || !accepts_key;
+        if (scene() != Scene::Gameplay || shvi::api()->script_owner_tick() != SHVI_OK) {
+            stop();
+            if (toggle) log("coop-diag F7 requires active gameplay and a script owner");
+            continue;
+        }
+        const auto primary = N::PLAYER::PLAYER_PED_ID();
+        const bool gameplay = present(primary) && N::CAM::IS_GAMEPLAY_CAM_RENDERING();
+        if (!gameplay) stop();
+        if (toggle && enabled) {
+            stop();
+        } else if (toggle && gameplay && experiment != DiagnosticMode::Routed &&
+                   !(temporary.lo || temporary.hi)) {
+            if (experiment == DiagnosticMode::Actor) {
+                const auto feet = point(N::ENTITY::GET_ENTITY_COORDS(primary, true));
+                const auto forward = point(N::ENTITY::GET_ENTITY_FORWARD_VECTOR(primary));
+                const auto heading = N::ENTITY::GET_ENTITY_HEADING(primary);
+                const auto spawn = feet + Point{forward.y, -forward.x, 0} * 2.5f;
+                if (finite(spawn) && std::isfinite(heading)) {
+                    const auto result = shvi::api()->ped_create(0xF9B2513AFA3DB54Cull, spawn.x, spawn.y, spawn.z,
+                        heading, 7000, &temporary);
+                    // ped_create may yield. Re-enter the observation loop before using game natives.
+                    enabled = result == SHVI_OK && (temporary.lo || temporary.hi);
+                    log(enabled ? "coop-diag experiment on; temporary actor, no profile or script tasks" :
+                        "coop-diag temporary actor unavailable");
+                    continue;
+                } else {
+                    log("coop-diag temporary actor unavailable");
+                }
+            } else {
+                if (uses_viewport(experiment) && !viewport_ready.load()) {
+                    log("coop-diag required render integration unavailable");
+                    continue;
+                }
+                enabled = true;
+                const auto now = GetTickCount64();
+                heartbeat.store(now);
+                session.fetch_add(1);
+                if (uses_viewport(experiment)) request(false, now);
+                display.store(true);
+                log("coop-diag experiment on");
+            }
+        } else if (toggle && experiment == DiagnosticMode::Routed) {
+            log("coop-diag marker: routed input observation only");
+        }
+        if ((temporary.lo || temporary.hi) && gameplay) {
+            if (SameActor(temporary, primary) || SameActor(temporary, OtherProtagonist()) || !present(temporary)) {
+                stop();
+                temporary = {};
+                log("coop-diag temporary actor identity no longer valid");
+            } else if (!enabled) {
+                auto delete_ref = temporary;
+                N::PED::DELETE_PED(shvi_p2u(&delete_ref));
+                if (!present(temporary)) {
+                    temporary = {};
+                    log("coop-diag temporary actor removed");
+                }
+            }
+        }
+        const auto now = GetTickCount64();
+        if (enabled && experiment != DiagnosticMode::Actor) {
+            heartbeat.store(now);
+            if (uses_viewport(experiment)) {
+                if (captured.load() == ticket) request(!(ticket & 1), now);
+                else if (deadline.expired(now, presents.load())) {
+                    log("coop-diag viewport acknowledgement timed out");
+                    stop();
+                }
+            }
+        }
+        probe.sample(frame, fresh, menu_open, primary, temporary, now);
+        if (now >= next_render_log) {
+            LogFrameObservations(now);
+            next_render_log = now + 1000;
+        }
+    }
+}
+
 void poll_menu_input() {
     static bool was_down = false;
     DWORD pid = 0;
@@ -453,8 +558,8 @@ void poll_menu_input() {
 
 extern "C" SHVI_PLUGIN_EXPORT int shvi_plugin_load(const shvi_api* api) {
     if (!shvi_api_compatible(api) || !SHVI_API_HAS(api, game_image) ||
-        !SHVI_API_HAS(api, ped_create) || !SHVI_API_HAS(api, script_owner_tick) ||
-        !SHVI_API_HAS(api, present_register) || !SHVI_API_HAS(api, world_get_all) ||
+        !SHVI_API_HAS(api, script_owner_tick) || !SHVI_API_HAS(api, native_exists) ||
+        !SHVI_API_HAS(api, present_register) ||
         api->game_build() != kBuild) {
         return SHVI_E_UNSUPPORTED;
     }
@@ -462,16 +567,31 @@ extern "C" SHVI_PLUGIN_EXPORT int shvi_plugin_load(const shvi_api* api) {
     std::size_t image_size = 0;
     game_image = static_cast<const std::uint8_t*>(api->game_image(&image_size));
     if (!game_image || image_size != 184995840) return SHVI_E_UNSUPPORTED;
+    wchar_t mode[32]{};
+    const auto mode_chars = GetEnvironmentVariableW(L"COOP_SPLITSCREEN_DIAGNOSTIC", mode, DWORD(std::size(mode)));
+    if (mode_chars >= std::size(mode)) return SHVI_E_UNSUPPORTED;
+    coop::experiment = coop::diagnostic_mode(mode);
+    if (coop::experiment == coop::DiagnosticMode::Invalid) return SHVI_E_UNSUPPORTED;
     if (!find_input_module()) {
         log("split: input ABI export unavailable");
         return SHVI_E_NOT_READY;
     }
-    if (!coop::ProfileNativesAvailable(api)) {
+    const bool diagnostic = coop::experiment != coop::DiagnosticMode::Off;
+    if (!diagnostic && (!SHVI_API_HAS(api, ped_create) || !SHVI_API_HAS(api, world_get_all) ||
+        !coop::ProfileNativesAvailable(api))) {
         log("split: native inventory or damage API unavailable");
         return SHVI_E_UNSUPPORTED;
     }
     coop::poll_menu_key = poll_menu_input;
-    for (const char* name : {
+    if (diagnostic && !coop::ProbeNativesAvailable(api)) return SHVI_E_UNSUPPORTED;
+    if (coop::experiment == coop::DiagnosticMode::Actor &&
+        (!SHVI_API_HAS(api, ped_create) ||
+         !api->native_exists(shvi::sdk::EngineHash("DELETE_PED")) ||
+         !api->native_exists(shvi::sdk::EngineHash("GET_ENTITY_COORDS")) ||
+         !api->native_exists(shvi::sdk::EngineHash("GET_ENTITY_FORWARD_VECTOR")) ||
+         !api->native_exists(shvi::sdk::EngineHash("VI_GET_SECONDARY_PLAYER_PED")) ||
+         !api->native_exists(shvi::sdk::EngineHash("GET_ENTITY_HEADING")))) return SHVI_E_UNSUPPORTED;
+    if (!diagnostic) for (const char* name : {
         "PLAYER_PED_ID", "DOES_ENTITY_EXIST", "GET_ENTITY_COORDS", "GET_ENTITY_FORWARD_VECTOR",
         "GET_ENTITY_HEADING", "GET_PED_BONE_COORDS", "IS_GAMEPLAY_CAM_RENDERING", "DELETE_PED", "IS_PED_DEAD_OR_DYING",
         "SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", "TASK_GO_TO_COORD_ANY_MEANS", "TASK_STAND_STILL",
@@ -488,7 +608,7 @@ extern "C" SHVI_PLUGIN_EXPORT int shvi_plugin_load(const shvi_api* api) {
     }
     const int result = api->present_register(coop::Present, nullptr);
     if (result != SHVI_OK) return result;
-    const int registered = api->script_register(SHVI_THIS_MODULE, script, nullptr);
+    const int registered = api->script_register(SHVI_THIS_MODULE, diagnostic ? diagnostic_script : script, nullptr);
     if (registered != SHVI_OK) {
         api->present_unregister(coop::Present, nullptr);
         return registered;
@@ -496,8 +616,12 @@ extern "C" SHVI_PLUGIN_EXPORT int shvi_plugin_load(const shvi_api* api) {
     if (api->keyboard_register(on_key, nullptr) != SHVI_OK) {
         log("split: using present-time F8 input");
     }
-    const bool installed = coop::InstallViewport(game_image, image_size);
-    viewport_ready.store(installed);
-    log(installed ? "split: gameplay viewport hooks installed" : "split: gameplay viewport unsupported");
+    if (!diagnostic || coop::uses_viewport(coop::experiment)) {
+        const bool viewport = coop::InstallViewport(game_image, image_size);
+        const bool installed = viewport &&
+            (coop::experiment != coop::DiagnosticMode::SameReset || coop::InstallTemporalReset());
+        viewport_ready.store(installed);
+        log(installed ? "split: gameplay viewport hooks installed" : "split: gameplay viewport unsupported");
+    }
     return SHVI_OK;
 }

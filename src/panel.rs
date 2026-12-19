@@ -23,7 +23,7 @@ use windows_sys::{
     Win32::{
         Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::Gdi::*,
-        System::LibraryLoader::GetModuleHandleW,
+        System::{LibraryLoader::GetModuleHandleW, SystemInformation::GetTickCount64},
         UI::{
             Input::{
                 KeyboardAndMouse::{GetAsyncKeyState, VK_F11, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE},
@@ -226,6 +226,7 @@ pub(crate) fn run_game(
     runtime: &Path,
     data: &Path,
 ) -> io::Result<ExitStatus> {
+    let diagnostic = command.get_envs().any(|(key, value)| key == "COOP_SPLITSCREEN_DIAGNOSTIC" && value.is_some());
     let log_reader = File::open(log_path);
     let mut publisher = Publisher::create()?;
     let mut child = command
@@ -253,7 +254,7 @@ pub(crate) fn run_game(
             scope,
             || {
                 let probe = log_reader.and_then(|file| Probe::connect(process, file));
-                run(process, &running, &mut output, slots, &mut publisher, probe, runtime, data, &pads);
+                run(process, &running, &mut output, slots, &mut publisher, probe, runtime, data, &pads, diagnostic);
             },
         ) {
             eprintln!("CoopSplitscreenVodka: diagnostics worker could not start: {error}");
@@ -274,6 +275,7 @@ fn run(
     runtime: &Path,
     data: &Path,
     pads: &Mutex<[PlayerInput; 4]>,
+    diagnostic: bool,
 ) {
     let panel = create_window();
     match &panel {
@@ -286,7 +288,7 @@ fn run(
     if let Err(error) = &probe {
         log(output, format_args!("could not observe story state: {error}"));
     }
-    panel_loop(window, process, running, output, slots, publisher, probe.ok(), runtime, data, pads);
+    panel_loop(window, process, running, output, slots, publisher, probe.ok(), runtime, data, pads, diagnostic);
     publisher.publish_menu(MenuFrame::CLOSED);
     publisher.publish(false, slots.map(|slot| PlayerInput { slot, ..Default::default() }));
     if let Ok((window, module)) = panel {
@@ -361,6 +363,7 @@ fn panel_loop(
     runtime: &Path,
     data: &Path,
     pads: &Mutex<[PlayerInput; 4]>,
+    diagnostic: bool,
 ) {
     let mut hotkey = ForegroundKey::default();
     let mut menu = Menu::new(slots);
@@ -373,6 +376,8 @@ fn panel_loop(
     let mut next_probe = Instant::now();
     let mut story = StoryState::Unavailable;
     let mut message = MSG::default();
+    let mut last_trigger_state = None;
+    let mut next_input_report = Instant::now();
     while running.load(Ordering::Relaxed) {
         // SAFETY: the window and messages belong to this thread.
         unsafe {
@@ -428,7 +433,7 @@ fn panel_loop(
                 if pressed[1] { menu.move_row(1); }
                 if pressed[2] { menu.change(-1, &saves); }
                 if pressed[3] { menu.change(1, &saves); }
-                if pressed[4] { menu.activate(&saves); }
+                if pressed[4] && (!diagnostic || menu.row < 2) { menu.activate(&saves); }
             }
             if previous != menu.slots || previous_command != menu.command {
                 if let Err(error) = controllers::save(runtime, menu.slots) {
@@ -449,7 +454,9 @@ fn panel_loop(
                 _ => PlayerInput { slot, ..Default::default() },
             }
         });
-        if menu.open || menu_was_open || suppress_until_release {
+        let raw = [players[0], players[1]];
+        let blocked = menu.open || menu_was_open || suppress_until_release;
+        if blocked {
             players = players.map(|input| PlayerInput {
                 slot: input.slot, connected: input.connected, ..Default::default()
             });
@@ -458,13 +465,36 @@ fn panel_loop(
         players[2].reserved = menu.story_slot;
         players[3].reserved = menu.appearance;
         let frame = publisher.publish(target.is_some(), players);
+        if diagnostic {
+            let held = raw.map(|p| (p.slot, p.connected, p.left_trigger > 30, p.right_trigger > 30));
+            let state = (held, blocked, target.is_some(), publisher.route_ready());
+            if last_trigger_state != Some(state) || now >= next_input_report {
+                last_trigger_state = Some(state);
+                next_input_report = now + Duration::from_secs(1);
+                // SAFETY: monotonic system uptime also used by the native probe.
+                let ms = unsafe { GetTickCount64() };
+                let [p1, p2, ..] = frame.players;
+                log(output, format_args!(
+                    "coop-diag host ms={ms} seq={} focus={} menu_blocked={blocked} sdl_ready={} \
+                     p1_slot={} raw_lt_rt={}/{} published_lt_rt={}/{} \
+                     p2_slot={} raw_lt_rt={}/{} published_lt_rt={}/{}",
+                    frame.sequence, frame.focused, state.3, p1.slot, raw[0].left_trigger, raw[0].right_trigger,
+                    p1.left_trigger, p1.right_trigger, p2.slot, raw[1].left_trigger, raw[1].right_trigger,
+                    p2.left_trigger, p2.right_trigger));
+            }
+        }
         let snapshot = if menu.open {
             let [p1, p2, action, save, appearance] = menu.entries();
-            let details = if menu.has_p2() {
+            if diagnostic {
+                MenuFrame::open(menu.row, [&p1, &p2, "F7 outside F8 toggles the experiment",
+                    "", "", "Diagnostic session", "Only input assignments apply here"])
+            } else {
+                let details = if menu.has_p2() {
                 let (money, ammo) = publisher.p2_loadout();
                 format!("P2 wallet ${money} · {ammo} rounds")
-            } else { menu.connected_devices() };
-            MenuFrame::open(menu.row, [&p1, &p2, &action, &save, &appearance, menu.label(), &details])
+                } else { menu.connected_devices() };
+                MenuFrame::open(menu.row, [&p1, &p2, &action, &save, &appearance, menu.label(), &details])
+            }
         } else { MenuFrame::CLOSED };
         publisher.publish_menu(snapshot);
         // SAFETY: F11 is queried only while the VODKA child owns the foreground.

@@ -7,7 +7,8 @@ if(NOT EXISTS "${SHVI_SDK}/shvi/shvi.h")
 endif()
 
 enable_testing()
-add_library(coop_story SHARED story.cpp compositor.cpp menu_bitmap.cpp player_profile.cpp viewport_camera.cpp)
+add_library(coop_story SHARED story.cpp compositor.cpp menu_bitmap.cpp player_profile.cpp viewport_camera.cpp
+    frame_trace.cpp player_probe.cpp)
 target_compile_features(coop_story PRIVATE cxx_std_20)
 target_compile_definitions(coop_story PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_include_directories(coop_story PRIVATE "${SHVI_SDK}")
@@ -18,7 +19,7 @@ add_executable(dual_view_tests dual_view_tests.cpp)
 target_compile_features(dual_view_tests PRIVATE cxx_std_20)
 add_test(NAME dual_view COMMAND dual_view_tests)
 
-add_executable(horizontal_gpu_test compositor.cpp menu_bitmap.cpp)
+add_executable(horizontal_gpu_test compositor.cpp menu_bitmap.cpp frame_trace.cpp)
 target_compile_features(horizontal_gpu_test PRIVATE cxx_std_20)
 target_compile_definitions(horizontal_gpu_test PRIVATE COOP_GPU_TEST WIN32_LEAN_AND_MEAN NOMINMAX)
 target_include_directories(horizontal_gpu_test PRIVATE "${SHVI_SDK}")

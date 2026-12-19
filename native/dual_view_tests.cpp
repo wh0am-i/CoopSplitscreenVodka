@@ -2,7 +2,17 @@
 #include "dual_view.hpp"
 #include "viewport_camera.hpp"
 
+static_assert(!coop::uses_viewport(coop::DiagnosticMode::Duplicate));
+static_assert(coop::draws_split(coop::DiagnosticMode::Duplicate));
+static_assert(coop::uses_viewport(coop::DiagnosticMode::SameReset));
+static_assert(coop::diagnostic_pose(coop::DiagnosticMode::SameReset) == coop::PoseChange::None);
+static_assert(coop::diagnostic_pose(coop::DiagnosticMode::Offset) ==
+              coop::diagnostic_pose(coop::DiagnosticMode::OffsetSplit));
+static_assert(!coop::draws_split(coop::DiagnosticMode::Offset));
+
 int main() {
+    const coop::PresentationSample copy{9, 42, 100};
+    if (copy.belongs_to(8) || !copy.belongs_to(9) || coop::PresentationSample{}.belongs_to(0)) return 20;
     const auto top = coop::horizontal(1081, 0);
     const auto bottom = coop::horizontal(1081, 1);
     if (top.top != 0 || top.height != 540 || bottom.top != 540 || bottom.height != 541) return 1;
